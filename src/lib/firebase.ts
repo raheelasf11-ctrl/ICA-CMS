@@ -1,5 +1,5 @@
-import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import { FirebaseApp, getApps, initializeApp } from 'firebase/app';
+import { Auth, getAuth, GoogleAuthProvider } from 'firebase/auth';
 import {
   doc,
   getDocFromServer,
@@ -8,13 +8,26 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-const app = initializeApp(firebaseConfig);
+const app = getApps().find((a) => a.name === '[DEFAULT]') || initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export const BOOTSTRAPPED_ADMIN_EMAIL = 'raheelasf11@gmail.com';
+export const PORTAL_LOGIN_DOMAIN = 'ica-school.local';
+
+export function toPortalAuthEmail(usernameOrEmail: string): string {
+  const trimmed = usernameOrEmail.trim().toLowerCase();
+  if (!trimmed) return '';
+  return trimmed.includes('@') ? trimmed : `${trimmed}@${PORTAL_LOGIN_DOMAIN}`;
+}
+
+export function getProvisioningAuth(): Auth {
+  const existing: FirebaseApp | undefined = getApps().find((a) => a.name === 'ica-provisioning');
+  const provApp = existing || initializeApp(firebaseConfig, 'ica-provisioning');
+  return getAuth(provApp);
+}
 
 export enum OperationType {
   CREATE = 'create',

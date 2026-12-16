@@ -198,10 +198,20 @@ export interface QuestionPaper {
   teacherName: string;
 }
 
+export type TestCategory =
+  | 'Daily Test'
+  | 'Assessment 1'
+  | 'Assessment 2'
+  | 'Final Paper'
+  | 'Weekly'
+  | 'Monthly'
+  | 'Chapter-wise'
+  | 'Term';
+
 export interface TestItem {
   id: string;
   title: string;
-  testType: 'Weekly' | 'Monthly' | 'Chapter-wise' | 'Term';
+  testType: TestCategory;
   classId: string;
   className: string;
   subjectId: string;
@@ -213,6 +223,15 @@ export interface TestItem {
   published: boolean;
   teacherId: string;
   teacherName: string;
+}
+
+export interface ExtractedStudentRow {
+  tempId: string;
+  fullName: string;
+  rollNo: string;
+  fatherName: string;
+  admissionNo?: string;
+  gender?: 'Male' | 'Female' | 'Other';
 }
 
 export interface MarkRecord {

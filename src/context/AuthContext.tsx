@@ -1,5 +1,11 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import {
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  User,
+} from 'firebase/auth';
 import {
   collection,
   doc,
@@ -17,43 +23,26 @@ import {
   googleProvider,
   handleFirestoreError,
   OperationType,
+  toPortalAuthEmail,
   withCreateTimestamps,
 } from '../lib/firebase';
-import { getPortalSessionToken, portalApiFetch, setPortalSessionToken } from '../lib/schoolService';
+import { formatFirebaseAuthError } from '../lib/schoolService';
 import { clampStr } from '../lib/validation';
 import { RoleBinding, UserAccount, UserRole } from '../types/school';
-
-export interface PortalAuthStatus {
-  needsInitialSetup: boolean;
-  canClaimStaffAccounts?: boolean;
-  adminConfigured: boolean;
-  teacherConfigured: boolean;
-  suggestedAdminUsername: string;
-  suggestedTeacherUsername: string;
-}
 
 interface AuthContextValue {
   firebaseUser: User | null;
   userAccount: UserAccount | null;
-  authMode: 'server' | 'firebase' | null;
   authReady: boolean;
   authError: string | null;
   unassignedEmail: string | null;
-  portalStatus: PortalAuthStatus | null;
   activeRole: UserRole;
   previewRole: UserRole | null;
   previewTeacherId: string;
   previewStudentId: string;
   setPreviewMode: (role: UserRole | null, entityId?: string) => void;
-  refreshPortalStatus: () => Promise<void>;
-  bootstrapStaffCredentials: (params: {
-    adminUsername: string;
-    adminPassword: string;
-    teacherUsername: string;
-    teacherPassword: string;
-  }) => Promise<void>;
   signInWithCredentials: (
-    username: string,
+    usernameOrEmail: string,
     password: string,
     portalRole?: UserRole,
   ) => Promise<void>;
@@ -64,37 +53,26 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+function portalLabelForRole(role: UserRole): string {
+  if (role === 'ADMIN') return 'Admin Office';
+  if (role === 'TEACHER') return 'Teacher Portal';
+  return 'Student Portal';
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [userAccount, setUserAccount] = useState<UserAccount | null>(null);
-  const [authMode, setAuthMode] = useState<'server' | 'firebase' | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [unassignedEmail, setUnassignedEmail] = useState<string | null>(null);
-  const [portalStatus, setPortalStatus] = useState<PortalAuthStatus | null>(null);
   const [previewRole, setPreviewRole] = useState<UserRole | null>(null);
   const [previewTeacherId, setPreviewTeacherId] = useState<string>('');
   const [previewStudentId, setPreviewStudentId] = useState<string>('');
-
-  const refreshPortalStatus = async () => {
-    try {
-      const status = await portalApiFetch<PortalAuthStatus>('/api/auth/status');
-      setPortalStatus(status);
-    } catch {
-      // Non-blocking fallback if server status check fails
-    }
-  };
+  const requestedPortalRef = useRef<UserRole | null>(null);
 
   const resolveFirebaseAccount = async (user: User | null) => {
-    // Do not clobber an active server username/password session
-    if (getPortalSessionToken()) {
-      setAuthReady(true);
-      return;
-    }
-
     if (!user) {
       setUserAccount(null);
-      setAuthMode(null);
       setUnassignedEmail(null);
       setPreviewRole(null);
       setAuthReady(true);
@@ -102,6 +80,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     const email = (user.email || '').toLowerCase();
+    const expectedPortal = requestedPortalRef.current;
+    requestedPortalRef.current = null;
+
     setAuthError(null);
     setUnassignedEmail(null);
 
@@ -109,25 +90,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const userRef = doc(db, 'users', user.uid);
       const userSnap = await getDoc(userRef);
 
+      let resolvedAccount: UserAccount | null = null;
+
       if (userSnap.exists()) {
         const data = { id: userSnap.id, ...(userSnap.data() as Record<string, unknown>) } as UserAccount;
         if (data.status === 'suspended') {
+          await signOut(auth).catch(() => undefined);
           setAuthError('This school account has been suspended by the Administrator.');
           setUserAccount(null);
-          setAuthMode(null);
           setAuthReady(true);
           return;
         }
-        setUserAccount(data);
-        setAuthMode('firebase');
-        setAuthReady(true);
-        return;
-      }
-
-      if (email === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase() && user.emailVerified) {
+        resolvedAccount = data;
+      } else if (email === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase() && user.emailVerified) {
         const newAdmin: Omit<UserAccount, 'id' | 'createdAt' | 'updatedAt'> = {
           uid: user.uid,
           email,
+          username: 'admin',
           displayName: clampStr(user.displayName || 'School Administrator', 120),
           role: 'ADMIN',
           linkedEntityId: 'admin_root',
@@ -137,49 +116,58 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           status: 'active',
         };
         await setDoc(userRef, withCreateTimestamps(newAdmin));
-        setUserAccount({ id: user.uid, ...newAdmin });
-        setAuthMode('firebase');
-        setAuthReady(true);
-        return;
-      }
-
-      const bindQ = query(
-        collection(db, 'role_bindings'),
-        where('email', '==', email),
-        limit(1),
-      );
-      const bindSnap = await getDocs(bindQ);
-      if (!bindSnap.empty) {
-        const bDoc = bindSnap.docs[0];
-        const binding = { id: bDoc.id, ...(bDoc.data() as Record<string, unknown>) } as RoleBinding;
-        if (binding.status !== 'active') {
-          setAuthError('Your school portal access is currently inactive. Contact the school office.');
-          setUserAccount(null);
-          setAuthMode(null);
-          setAuthReady(true);
-          return;
+        resolvedAccount = { id: user.uid, ...newAdmin };
+      } else if (user.emailVerified && email) {
+        const bindQ = query(
+          collection(db, 'role_bindings'),
+          where('email', '==', email),
+          limit(1),
+        );
+        const bindSnap = await getDocs(bindQ);
+        if (!bindSnap.empty) {
+          const bDoc = bindSnap.docs[0];
+          const binding = { id: bDoc.id, ...(bDoc.data() as Record<string, unknown>) } as RoleBinding;
+          if (binding.status !== 'active') {
+            await signOut(auth).catch(() => undefined);
+            setAuthError('Your school portal access is currently inactive. Contact the school office.');
+            setUserAccount(null);
+            setAuthReady(true);
+            return;
+          }
+          const linkedAccount: Omit<UserAccount, 'id' | 'createdAt' | 'updatedAt'> = {
+            uid: user.uid,
+            email,
+            username: clampStr(binding.portalUsername || email.split('@')[0], 64),
+            displayName: clampStr(user.displayName || binding.portalUsername || email, 120),
+            role: binding.role,
+            linkedEntityId: binding.linkedEntityId,
+            bindingId: bDoc.id,
+            assignedClassIds: binding.assignedClassIds || [],
+            classId: binding.classId || '',
+            status: 'active',
+          };
+          await setDoc(userRef, withCreateTimestamps(linkedAccount));
+          resolvedAccount = { id: user.uid, ...linkedAccount };
         }
-        const linkedAccount: Omit<UserAccount, 'id' | 'createdAt' | 'updatedAt'> = {
-          uid: user.uid,
-          email,
-          displayName: clampStr(user.displayName || binding.portalUsername || email, 120),
-          role: binding.role,
-          linkedEntityId: binding.linkedEntityId,
-          bindingId: bDoc.id,
-          assignedClassIds: binding.assignedClassIds || [],
-          classId: binding.classId || '',
-          status: 'active',
-        };
-        await setDoc(userRef, withCreateTimestamps(linkedAccount));
-        setUserAccount({ id: user.uid, ...linkedAccount });
-        setAuthMode('firebase');
+      }
+
+      if (!resolvedAccount) {
+        setUnassignedEmail(email || 'Unlinked account');
+        setUserAccount(null);
         setAuthReady(true);
         return;
       }
 
-      setUnassignedEmail(email);
-      setUserAccount(null);
-      setAuthMode(null);
+      if (expectedPortal && resolvedAccount.role !== expectedPortal) {
+        const label = portalLabelForRole(resolvedAccount.role);
+        await signOut(auth).catch(() => undefined);
+        setUserAccount(null);
+        setAuthError(`This account belongs to the ${label}. Please select the ${label} tab to sign in.`);
+        setAuthReady(true);
+        return;
+      }
+
+      setUserAccount(resolvedAccount);
       setAuthReady(true);
     } catch (error) {
       try {
@@ -192,75 +180,56 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   useEffect(() => {
-    void refreshPortalStatus();
     const unsub = onAuthStateChanged(auth, (user) => {
       setFirebaseUser(user);
-      if (!getPortalSessionToken()) {
-        setAuthReady(false);
-        void resolveFirebaseAccount(user);
-      }
+      setAuthReady(false);
+      void resolveFirebaseAccount(user);
     });
     return unsub;
   }, []);
 
-  const bootstrapStaffCredentials = async (params: {
-    adminUsername: string;
-    adminPassword: string;
-    teacherUsername: string;
-    teacherPassword: string;
-  }) => {
-    setAuthError(null);
-    await portalApiFetch('/api/auth/bootstrap', {
-      method: 'POST',
-      body: JSON.stringify(params),
-    });
-    await refreshPortalStatus();
-  };
-
   const signInWithCredentials = async (
-    username: string,
+    usernameOrEmail: string,
     password: string,
     portalRole?: UserRole,
   ) => {
     setAuthError(null);
     setUnassignedEmail(null);
+    const authEmail = toPortalAuthEmail(usernameOrEmail);
+    if (!authEmail || !password) {
+      const msg = 'Username/email and password are required.';
+      setAuthError(msg);
+      throw new Error(msg);
+    }
+    requestedPortalRef.current = portalRole || null;
     try {
-      const res = await portalApiFetch<{ token: string; account: UserAccount }>('/api/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({ username, password, portalRole }),
-      });
-      setPortalSessionToken(res.token, {
-        uid: res.account.uid,
-        name: res.account.displayName,
-        role: res.account.role,
-      });
-      setUserAccount(res.account);
-      setAuthMode('server');
-      setAuthReady(true);
+      await signInWithEmailAndPassword(auth, authEmail, password);
     } catch (error) {
-      setPortalSessionToken(null, null);
-      setAuthError(error instanceof Error ? error.message : 'Sign-in failed.');
-      throw error;
+      requestedPortalRef.current = null;
+      const friendly = formatFirebaseAuthError(error, 'login');
+      setAuthError(friendly);
+      throw new Error(friendly);
     }
   };
 
-  const signInWithGoogle = async () => {
+  const signInWithGoogle = async (preferredPortal?: UserRole) => {
     setAuthError(null);
-    setPortalSessionToken(null, null);
+    setUnassignedEmail(null);
+    requestedPortalRef.current = preferredPortal || null;
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (error) {
-      setAuthError(error instanceof Error ? error.message : 'Google sign-in was cancelled or failed.');
+      requestedPortalRef.current = null;
+      setAuthError(formatFirebaseAuthError(error, 'login'));
     }
   };
 
   const logout = async () => {
+    requestedPortalRef.current = null;
     setPreviewRole(null);
     setPreviewTeacherId('');
     setPreviewStudentId('');
-    setPortalSessionToken(null, null);
     setUserAccount(null);
-    setAuthMode(null);
     setUnassignedEmail(null);
     setAuthError(null);
     if (auth.currentUser) {
@@ -269,11 +238,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const refreshAccount = async () => {
-    if (getPortalSessionToken()) {
-      const data = await portalApiFetch<{ account: UserAccount }>('/api/auth/me');
-      setUserAccount(data.account);
-      return;
-    }
     await resolveFirebaseAccount(auth.currentUser);
   };
 
@@ -300,18 +264,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       value={{
         firebaseUser,
         userAccount,
-        authMode,
         authReady,
         authError,
         unassignedEmail,
-        portalStatus,
         activeRole,
         previewRole,
         previewTeacherId,
         previewStudentId,
         setPreviewMode,
-        refreshPortalStatus,
-        bootstrapStaffCredentials,
         signInWithCredentials,
         signInWithGoogle,
         logout,

@@ -1,23 +1,26 @@
 import React, { useEffect, useState } from 'react';
-import { KeyRound, Pencil, Plus, Trash2 } from 'lucide-react';
+import { KeyRound, Mail, Pencil, Plus, ShieldCheck, Trash2, UserPlus } from 'lucide-react';
+import { ClassDirectoryAndImport } from '../components/ClassDirectoryAndImport';
 import { DataTable, ColumnDef } from '../components/ui/DataTable';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { useAuth } from '../context/AuthContext';
+import { PORTAL_LOGIN_DOMAIN } from '../lib/firebase';
 import {
   createRecord,
   deleteRecord,
   logActivity,
-  savePortalCredential,
+  provisionPortalAuthUser,
+  sendPortalPasswordReset,
   syncLinkedUserAccount,
   updateRecord,
 } from '../lib/schoolService';
 import { clampStr, makeDocId } from '../lib/validation';
 import {
-  PortalCredentialSummary,
   RoleBinding,
   SchoolClass,
   Student,
   Teacher,
+  UserAccount,
   UserRole,
 } from '../types/school';
 
@@ -26,7 +29,7 @@ interface TeachersStudentsModuleProps {
   students: Student[];
   classes: SchoolClass[];
   roleBindings: RoleBinding[];
-  credentials: PortalCredentialSummary[];
+  userAccounts: UserAccount[];
   onRefresh: () => Promise<void>;
   notify: (type: 'success' | 'error', text: string) => void;
 }
@@ -36,22 +39,21 @@ export function TeachersStudentsModule({
   students,
   classes,
   roleBindings,
-  credentials,
+  userAccounts,
   onRefresh,
   notify,
 }: TeachersStudentsModuleProps) {
-  const { activeRole, authMode, userAccount, refreshAccount } = useAuth();
+  const { activeRole, userAccount, refreshAccount } = useAuth();
   const isAdmin = activeRole === 'ADMIN';
-  const isServerAuth = authMode === 'server';
 
-  const [tab, setTab] = useState<'teachers' | 'students' | 'credentials'>(
-    isAdmin ? 'teachers' : 'students',
+  const [tab, setTab] = useState<'directory' | 'teachers' | 'students' | 'credentials'>(
+    isAdmin ? 'directory' : 'directory',
   );
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (!isAdmin && tab === 'teachers') {
-      setTab('students');
+      setTab('directory');
     }
   }, [isAdmin, tab]);
 
@@ -89,19 +91,20 @@ export function TeachersStudentsModule({
   const [sGender, setSGender] = useState<'Male' | 'Female' | 'Other'>('Male');
   const [sStatus, setSStatus] = useState<'active' | 'inactive'>('active');
 
-  // Server credential edit state
-  const [editingCredTarget, setEditingCredTarget] = useState<{
+  // Firebase Auth user provisioning state
+  const [provisioningTarget, setProvisioningTarget] = useState<{
     linkedEntityId: string;
+    bindingId: string;
     role: UserRole;
     displayName: string;
     classId: string;
     assignedClassIds: string[];
   } | null>(null);
-  const [cUsername, setCUsername] = useState('');
-  const [cPassword, setCPassword] = useState('');
-  const [cStatus, setCStatus] = useState<'active' | 'suspended'>('active');
+  const [pUsername, setPUsername] = useState('');
+  const [pPassword, setPPassword] = useState('');
+  const [pStatus, setPStatus] = useState<'active' | 'suspended'>('active');
 
-  // Firebase role_binding edit state
+  // Firebase role_binding edit state (for Google Sign-In linking)
   const [editingBindingId, setEditingBindingId] = useState<string | null>(null);
   const [bEmail, setBEmail] = useState('');
   const [bUsername, setBUsername] = useState('');
@@ -149,30 +152,24 @@ export function TeachersStudentsModule({
     );
   };
 
-  const openCredentialEditorForStudent = (s: Student) => {
-    const existingCred = credentials.find((c) => c.linkedEntityId === s.id);
+  const findAccountByEntity = (entityId: string) =>
+    userAccounts.find((u) => u.linkedEntityId === entityId);
+
+  const openLoginSetupForStudent = (s: Student) => {
+    const existingAccount = findAccountByEntity(s.id);
     setTab('credentials');
-    if (isServerAuth) {
-      setEditingCredTarget({
-        linkedEntityId: s.id,
-        role: 'STUDENT',
-        displayName: s.fullName,
-        classId: s.classId,
-        assignedClassIds: [],
-      });
-      setCUsername(existingCred?.username || s.portalUsername || '');
-      setCPassword('');
-      setCStatus(existingCred?.status || (s.status === 'active' ? 'active' : 'suspended'));
-    } else {
-      const bind = roleBindings.find((b) => b.linkedEntityId === s.id);
-      if (bind) {
-        setEditingBindingId(bind.id);
-        setBEmail(bind.email);
-        setBUsername(bind.portalUsername);
-        setBAccessCode(bind.accessCode);
-        setBStatus(bind.status);
-      }
-    }
+    setEditingBindingId(null);
+    setProvisioningTarget({
+      linkedEntityId: s.id,
+      bindingId: `bind_${s.id}`,
+      role: 'STUDENT',
+      displayName: s.fullName,
+      classId: s.classId,
+      assignedClassIds: [],
+    });
+    setPUsername(existingAccount?.username || s.portalUsername || '');
+    setPPassword('');
+    setPStatus(existingAccount?.status || (s.status === 'active' ? 'active' : 'suspended'));
   };
 
   const handleSaveTeacher = async (e: React.FormEvent) => {
@@ -182,14 +179,19 @@ export function TeachersStudentsModule({
       notify('error', 'Teacher full name and email or portal username are required.');
       return;
     }
+    if (tPassword && tPassword.length < 6) {
+      notify('error', 'Firebase Authentication password must be at least 6 characters.');
+      return;
+    }
+
     setSaving(true);
     try {
       const id = editingTeacherId || makeDocId('tch');
       const username = clampStr(
-        tUsername || (tCode || tName.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12)),
+        (tUsername.trim() || tCode.trim() || tName.replace(/[^a-zA-Z0-9]/g, '').slice(0, 12)).toLowerCase(),
         64,
       );
-      const emailLower = clampStr(tEmail || `${username.toLowerCase()}@ica-school.edu`, 160).toLowerCase();
+      const emailLower = clampStr(tEmail.trim() || `${username}@${PORTAL_LOGIN_DOMAIN}`, 160).toLowerCase();
       const payload = {
         fullName: clampStr(tName, 120),
         employeeCode: clampStr(tCode || username.toUpperCase(), 32),
@@ -213,7 +215,7 @@ export function TeachersStudentsModule({
         linkedEntityId: id,
         assignedClassIds: tAssignedClasses,
         classId: '',
-        portalUsername: clampStr(username.toLowerCase(), 64),
+        portalUsername: username,
         accessCode: existingBinding?.accessCode || 'TCH-2026',
         status: tStatus === 'active' ? 'active' : 'suspended',
       };
@@ -227,7 +229,7 @@ export function TeachersStudentsModule({
         }
         await syncLinkedUserAccount(id, {
           assignedClassIds: tAssignedClasses,
-          email: emailLower,
+          displayName: payload.fullName,
           status: tStatus === 'active' ? 'active' : 'suspended',
         });
       } else {
@@ -235,13 +237,14 @@ export function TeachersStudentsModule({
         await createRecord('role_bindings', bindingId, bindingPayload);
       }
 
-      if (isServerAuth && username && (tPassword || credentials.some((c) => c.linkedEntityId === id))) {
-        await savePortalCredential({
-          linkedEntityId: id,
+      if (tPassword.trim().length >= 6) {
+        await provisionPortalAuthUser({
+          usernameOrEmail: username,
+          password: tPassword,
           role: 'TEACHER',
-          username,
-          password: tPassword || undefined,
           displayName: payload.fullName,
+          linkedEntityId: id,
+          bindingId,
           assignedClassIds: tAssignedClasses,
           status: tStatus === 'active' ? 'active' : 'suspended',
         });
@@ -255,7 +258,14 @@ export function TeachersStudentsModule({
         targetTitle: payload.fullName,
       });
 
-      notify('success', editingTeacherId ? 'Teacher updated.' : 'Teacher added.');
+      notify(
+        'success',
+        tPassword.trim().length >= 6
+          ? `Teacher ${payload.fullName} saved with login "${username}".`
+          : editingTeacherId
+            ? 'Teacher updated.'
+            : 'Teacher added.',
+      );
       resetTeacherForm();
       await onRefresh();
     } catch (err) {
@@ -273,25 +283,20 @@ export function TeachersStudentsModule({
     }
 
     const derivedUsername = clampStr(
-      sUsername.trim() ||
-        `${sName.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10)}${sRollNo || '01'}`,
+      (
+        sUsername.trim() ||
+        `${sName.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10)}${sRollNo || '01'}`
+      ).toLowerCase(),
       64,
     );
 
-    if (isServerAuth) {
-      const existingCred = editingStudentId
-        ? credentials.find((c) => c.linkedEntityId === editingStudentId)
-        : null;
-      if (!existingCred && sPassword.length < 4) {
-        notify('error', 'Please set a student login password (at least 4 characters).');
-        return;
-      }
-      if (sPassword && sPassword.length < 4) {
-        notify('error', 'Student password must be at least 4 characters.');
-        return;
-      }
-    } else if (!sEmail.trim()) {
-      notify('error', 'Student email is required.');
+    const existingAuthAccount = editingStudentId ? findAccountByEntity(editingStudentId) : null;
+    if (!existingAuthAccount && !sEmail.trim() && sPassword.trim().length < 6) {
+      notify('error', 'Enter a portal password (minimum 6 characters) or a student Google email.');
+      return;
+    }
+    if (sPassword.trim() && sPassword.trim().length < 6) {
+      notify('error', 'Firebase Authentication password must be at least 6 characters.');
       return;
     }
 
@@ -300,7 +305,7 @@ export function TeachersStudentsModule({
       const id = editingStudentId || makeDocId('stu');
       const cls = classes.find((c) => c.id === sClassId);
       const emailLower = clampStr(
-        sEmail.trim() || `${derivedUsername.toLowerCase()}@student.ica-school.edu`,
+        sEmail.trim() || `${derivedUsername}@${PORTAL_LOGIN_DOMAIN}`,
         160,
       ).toLowerCase();
 
@@ -329,7 +334,7 @@ export function TeachersStudentsModule({
         assignedClassIds: [],
         classId: sClassId,
         portalUsername: derivedUsername,
-        accessCode: clampStr(sAccessCode || 'Set by Staff', 64),
+        accessCode: clampStr(sAccessCode || 'STU-2026', 64),
         status: sStatus === 'active' ? 'active' : 'suspended',
       };
 
@@ -342,7 +347,7 @@ export function TeachersStudentsModule({
         }
         await syncLinkedUserAccount(id, {
           classId: sClassId,
-          email: emailLower,
+          displayName: payload.fullName,
           status: sStatus === 'active' ? 'active' : 'suspended',
         });
       } else {
@@ -350,13 +355,14 @@ export function TeachersStudentsModule({
         await createRecord('role_bindings', bindingId, bindingPayload);
       }
 
-      if (isServerAuth) {
-        await savePortalCredential({
-          linkedEntityId: id,
+      if (sPassword.trim().length >= 6) {
+        await provisionPortalAuthUser({
+          usernameOrEmail: derivedUsername,
+          password: sPassword,
           role: 'STUDENT',
-          username: derivedUsername,
-          password: sPassword || undefined,
           displayName: payload.fullName,
+          linkedEntityId: id,
+          bindingId,
           classId: sClassId,
           status: sStatus === 'active' ? 'active' : 'suspended',
         });
@@ -372,9 +378,11 @@ export function TeachersStudentsModule({
 
       notify(
         'success',
-        editingStudentId
-          ? `Student ${payload.fullName} updated.`
-          : `Student ${payload.fullName} created with username "${derivedUsername}".`,
+        sPassword.trim().length >= 6
+          ? `Student ${payload.fullName} saved with Firebase login "${derivedUsername}".`
+          : editingStudentId
+            ? `Student ${payload.fullName} updated.`
+            : `Student ${payload.fullName} enrolled.`,
       );
       resetStudentForm();
       await onRefresh();
@@ -385,56 +393,100 @@ export function TeachersStudentsModule({
     }
   };
 
-  const handleSaveServerCredential = async (e: React.FormEvent) => {
+  const handleProvisionAccount = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingCredTarget) return;
-    if (!cUsername.trim()) {
-      notify('error', 'Username is required.');
+    if (!provisioningTarget) return;
+    if (!pUsername.trim()) {
+      notify('error', 'Username or email is required.');
       return;
     }
-    const existingCred = credentials.find((c) => c.linkedEntityId === editingCredTarget.linkedEntityId);
-    if (!existingCred && cPassword.length < 4) {
-      notify('error', 'Password is required (minimum 4 characters) for a new login.');
-      return;
-    }
-    if (cPassword && cPassword.length < 4) {
-      notify('error', 'Password must be at least 4 characters.');
+    if (pPassword.length < 6) {
+      notify('error', 'Firebase Authentication password must be at least 6 characters.');
       return;
     }
 
     setSaving(true);
     try {
-      await savePortalCredential({
-        linkedEntityId: editingCredTarget.linkedEntityId,
-        role: editingCredTarget.role,
-        username: cUsername.trim(),
-        password: cPassword || undefined,
-        displayName: editingCredTarget.displayName,
-        classId: editingCredTarget.classId,
-        assignedClassIds: editingCredTarget.assignedClassIds,
-        status: cStatus,
+      const res = await provisionPortalAuthUser({
+        usernameOrEmail: pUsername.trim(),
+        password: pPassword,
+        role: provisioningTarget.role,
+        displayName: provisioningTarget.displayName || pUsername.trim(),
+        linkedEntityId: provisioningTarget.linkedEntityId,
+        bindingId: provisioningTarget.bindingId,
+        classId: provisioningTarget.classId,
+        assignedClassIds: provisioningTarget.assignedClassIds,
+        status: pStatus,
       });
+
+      if (provisioningTarget.role === 'STUDENT') {
+        const studentDoc = students.find((s) => s.id === provisioningTarget.linkedEntityId);
+        if (studentDoc) {
+          await updateRecord('students', studentDoc.id, { portalUsername: res.username });
+        }
+        const bindDoc = roleBindings.find((b) => b.linkedEntityId === provisioningTarget.linkedEntityId);
+        if (bindDoc) {
+          await updateRecord('role_bindings', bindDoc.id, { portalUsername: res.username });
+        }
+      }
 
       await logActivity({
         actorName: userAccount?.displayName || (isAdmin ? 'Administrator' : 'Teacher'),
         actorRole: isAdmin ? 'ADMIN' : 'TEACHER',
-        action: 'Updated login credentials',
+        action: 'Created Firebase portal login',
         module: 'Credentials',
-        targetTitle: `${editingCredTarget.displayName} (@${cUsername.trim()})`,
+        targetTitle: `${provisioningTarget.displayName || res.username} (@${res.username})`,
       });
 
-      if (editingCredTarget.linkedEntityId === userAccount?.linkedEntityId) {
-        await refreshAccount();
-      }
-
-      notify('success', `Credentials saved for @${cUsername.trim()}.`);
-      setEditingCredTarget(null);
-      setCPassword('');
+      notify(
+        'success',
+        `Firebase login created for @${res.username} (${provisioningTarget.role}).`,
+      );
+      setProvisioningTarget(null);
+      setPUsername('');
+      setPPassword('');
       await onRefresh();
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Failed to update credentials.');
+      notify('error', err instanceof Error ? err.message : 'Could not create Firebase login.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleToggleAccountStatus = async (acct: UserAccount) => {
+    const nextStatus = acct.status === 'active' ? 'suspended' : 'active';
+    setSaving(true);
+    try {
+      await updateRecord('users', acct.id, { status: nextStatus });
+      const bind = roleBindings.find((b) => b.linkedEntityId === acct.linkedEntityId);
+      if (bind) {
+        await updateRecord('role_bindings', bind.id, { status: nextStatus });
+      }
+      if (acct.id === userAccount?.id) {
+        await refreshAccount();
+      }
+      notify('success', `${acct.displayName} is now ${nextStatus}.`);
+      await onRefresh();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to update account status.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSendResetEmail = async (acct: UserAccount) => {
+    if (acct.email.endsWith(`@${PORTAL_LOGIN_DOMAIN}`)) {
+      notify(
+        'error',
+        `"@${acct.username || acct.displayName}" uses an internal school username without a real inbox. Create a new username login if needed.`,
+      );
+      return;
+    }
+    try {
+      await sendPortalPasswordReset(acct.email);
+      notify('success', `Password reset email sent to ${acct.email}.`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to send reset email.');
     }
   };
 
@@ -456,11 +508,11 @@ export function TeachersStudentsModule({
           status: bStatus,
         });
       }
-      notify('success', 'Login credentials updated.');
+      notify('success', 'Role binding updated.');
       setEditingBindingId(null);
       await onRefresh();
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Failed to update credentials.');
+      notify('error', err instanceof Error ? err.message : 'Failed to update binding.');
     } finally {
       setSaving(false);
     }
@@ -475,6 +527,7 @@ export function TeachersStudentsModule({
       if (binding) {
         await deleteRecord('role_bindings', binding.id);
       }
+      await syncLinkedUserAccount(deleteTarget.id, { status: 'suspended' });
       notify('success', `${deleteTarget.label} removed.`);
       setDeleteTarget(null);
       await onRefresh();
@@ -515,7 +568,7 @@ export function TeachersStudentsModule({
       render: (t) => (
         <span className="text-xs text-slate-700">
           {t.assignedClassIds.length === 0
-            ? 'All / Unassigned'
+            ? 'Unassigned'
             : t.assignedClassIds
                 .map((cid) => {
                   const c = classes.find((cl) => cl.id === cid);
@@ -526,13 +579,18 @@ export function TeachersStudentsModule({
       ),
     },
     {
-      key: 'status',
-      header: 'Status',
-      render: (t) => (
-        <span className={t.status === 'active' ? 'text-emerald-700 font-medium' : 'text-slate-500'}>
-          {t.status === 'active' ? 'Active' : 'Inactive'}
-        </span>
-      ),
+      key: 'login',
+      header: 'Firebase Login',
+      render: (t) => {
+        const acct = findAccountByEntity(t.id);
+        return acct ? (
+          <span className="font-mono text-xs text-emerald-700">
+            @{acct.username || acct.email.split('@')[0]}
+          </span>
+        ) : (
+          <span className="text-xs text-amber-700">Not provisioned</span>
+        );
+      },
     },
     {
       key: 'actions',
@@ -543,7 +601,31 @@ export function TeachersStudentsModule({
           <button
             type="button"
             onClick={() => {
-              const cred = credentials.find((c) => c.linkedEntityId === t.id);
+              const acct = findAccountByEntity(t.id);
+              setTab('credentials');
+              setEditingBindingId(null);
+              setProvisioningTarget({
+                linkedEntityId: t.id,
+                bindingId: `bind_${t.id}`,
+                role: 'TEACHER',
+                displayName: t.fullName,
+                classId: '',
+                assignedClassIds: t.assignedClassIds || [],
+              });
+              setPUsername(acct?.username || t.employeeCode.toLowerCase());
+              setPPassword('');
+              setPStatus(t.status === 'active' ? 'active' : 'suspended');
+            }}
+            className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg"
+            title="Create Firebase Login"
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            <span>Login</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const acct = findAccountByEntity(t.id);
               setEditingTeacherId(t.id);
               setTName(t.fullName);
               setTCode(t.employeeCode);
@@ -551,7 +633,7 @@ export function TeachersStudentsModule({
               setTPhone(t.phone);
               setTQual(t.qualification);
               setTSpec(t.specialization);
-              setTUsername(cred?.username || t.employeeCode.toLowerCase());
+              setTUsername(acct?.username || t.employeeCode.toLowerCase());
               setTPassword('');
               setTAssignedClasses(t.assignedClassIds || []);
               setTStatus(t.status);
@@ -604,16 +686,14 @@ export function TeachersStudentsModule({
       key: 'login',
       header: 'Portal Username',
       render: (s) => {
-        const cred = credentials.find((c) => c.linkedEntityId === s.id);
-        const uname = cred?.username || s.portalUsername;
+        const acct = findAccountByEntity(s.id);
+        const uname = acct?.username || s.portalUsername;
         return (
           <div>
             <span className="font-mono text-xs text-slate-900">{uname || 'Not set'}</span>
-            {isServerAuth && (
-              <p className={`text-[11px] ${cred ? 'text-emerald-700' : 'text-amber-700'}`}>
-                {cred ? 'Password active' : 'Password not set'}
-              </p>
-            )}
+            <p className={`text-[11px] ${acct ? 'text-emerald-700' : 'text-amber-700'}`}>
+              {acct ? 'Firebase login active' : 'Password not created'}
+            </p>
           </div>
         );
       },
@@ -636,9 +716,9 @@ export function TeachersStudentsModule({
         <div className="inline-flex items-center gap-1">
           <button
             type="button"
-            onClick={() => openCredentialEditorForStudent(s)}
+            onClick={() => openLoginSetupForStudent(s)}
             className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg"
-            title="Set Username & Password"
+            title="Create Student Firebase Login"
           >
             <KeyRound className="w-3.5 h-3.5" />
             <span>Login</span>
@@ -646,7 +726,7 @@ export function TeachersStudentsModule({
           <button
             type="button"
             onClick={() => {
-              const cred = credentials.find((c) => c.linkedEntityId === s.id);
+              const acct = findAccountByEntity(s.id);
               setEditingStudentId(s.id);
               setSName(s.fullName);
               setSAdmNo(s.admissionNo);
@@ -655,7 +735,7 @@ export function TeachersStudentsModule({
               setSGuardian(s.guardianName);
               setSPhone(s.guardianPhone);
               setSEmail(s.email);
-              setSUsername(cred?.username || s.portalUsername);
+              setSUsername(acct?.username || s.portalUsername);
               setSPassword('');
               setSDob(s.dateOfBirth);
               setSGender(s.gender);
@@ -683,31 +763,38 @@ export function TeachersStudentsModule({
     },
   ];
 
-  const credentialCols: ColumnDef<PortalCredentialSummary>[] = [
+  const userCols: ColumnDef<UserAccount>[] = [
     {
       key: 'username',
-      header: 'Login Username',
-      sortValue: (c) => c.username,
-      render: (c) => <span className="font-mono text-xs font-semibold text-slate-900">{c.username}</span>,
+      header: 'Username / Email',
+      sortValue: (u) => u.username || u.email,
+      render: (u) => (
+        <div>
+          <span className="font-mono text-xs font-semibold text-slate-900">
+            {u.username || u.email.split('@')[0]}
+          </span>
+          <p className="text-[11px] font-mono text-slate-500">{u.email}</p>
+        </div>
+      ),
     },
     {
       key: 'name',
       header: 'Account Holder',
-      sortValue: (c) => c.displayName,
-      render: (c) => <span className="text-sm text-slate-800">{c.displayName}</span>,
+      sortValue: (u) => u.displayName,
+      render: (u) => <span className="text-sm text-slate-800">{u.displayName}</span>,
     },
     {
       key: 'role',
       header: 'Role',
-      sortValue: (c) => c.role,
-      render: (c) => <span className="text-xs font-semibold text-slate-700">{c.role}</span>,
+      sortValue: (u) => u.role,
+      render: (u) => <span className="text-xs font-semibold text-slate-700">{u.role}</span>,
     },
     {
       key: 'status',
       header: 'Status',
-      render: (c) => (
-        <span className={c.status === 'active' ? 'text-emerald-700 font-medium' : 'text-red-700 font-medium'}>
-          {c.status === 'active' ? 'Active' : 'Suspended'}
+      render: (u) => (
+        <span className={u.status === 'active' ? 'text-emerald-700 font-medium' : 'text-red-700 font-medium'}>
+          {u.status === 'active' ? 'Active' : 'Suspended'}
         </span>
       ),
     },
@@ -715,26 +802,32 @@ export function TeachersStudentsModule({
       key: 'actions',
       header: 'Manage',
       align: 'right',
-      render: (c) => (
-        <button
-          type="button"
-          onClick={() => {
-            setEditingCredTarget({
-              linkedEntityId: c.linkedEntityId,
-              role: c.role,
-              displayName: c.displayName,
-              classId: c.classId,
-              assignedClassIds: c.assignedClassIds,
-            });
-            setCUsername(c.username);
-            setCPassword('');
-            setCStatus(c.status);
-          }}
-          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg"
-        >
-          <KeyRound className="w-3.5 h-3.5" />
-          Set Username / Password
-        </button>
+      render: (u) => (
+        <div className="inline-flex items-center gap-1.5">
+          {!u.email.endsWith(`@${PORTAL_LOGIN_DOMAIN}`) && (
+            <button
+              type="button"
+              onClick={() => void handleSendResetEmail(u)}
+              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg"
+              title="Send Firebase password reset email"
+            >
+              <Mail className="w-3.5 h-3.5" />
+              Reset Email
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => void handleToggleAccountStatus(u)}
+            className={`px-2.5 py-1 text-xs font-medium rounded-lg ${
+              u.status === 'active'
+                ? 'text-red-700 bg-red-50 hover:bg-red-100'
+                : 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100'
+            }`}
+          >
+            {u.status === 'active' ? 'Suspend' : 'Activate'}
+          </button>
+        </div>
       ),
     },
   ];
@@ -778,6 +871,7 @@ export function TeachersStudentsModule({
         <button
           type="button"
           onClick={() => {
+            setProvisioningTarget(null);
             setEditingBindingId(b.id);
             setBEmail(b.email);
             setBUsername(b.portalUsername);
@@ -787,19 +881,28 @@ export function TeachersStudentsModule({
           className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg"
         >
           <KeyRound className="w-3.5 h-3.5" />
-          Edit Access
+          Edit Binding
         </button>
       ),
     },
   ];
 
-  const studentsWithoutCreds = isServerAuth
-    ? students.filter((s) => !credentials.some((c) => c.linkedEntityId === s.id))
-    : [];
+  const studentsWithoutLogin = students.filter(
+    (s) => !userAccounts.some((u) => u.linkedEntityId === s.id),
+  );
 
   return (
     <div className="space-y-6">
-      <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl">
+      <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-xl">
+        <button
+          type="button"
+          onClick={() => setTab('directory')}
+          className={`px-4 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+            tab === 'directory' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          Class Directory (1st–10th) &amp; Bulk Import
+        </button>
         {isAdmin && (
           <button
             type="button"
@@ -818,7 +921,7 @@ export function TeachersStudentsModule({
             tab === 'students' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'
           }`}
         >
-          Students ({students.length})
+          Enroll / Edit Student ({students.length})
         </button>
         <button
           type="button"
@@ -830,6 +933,20 @@ export function TeachersStudentsModule({
           {isAdmin ? 'Accounts & Login Credentials' : 'Student Login Credentials'}
         </button>
       </div>
+
+      {tab === 'directory' && (
+        <ClassDirectoryAndImport
+          classes={classes}
+          students={students}
+          onRefresh={onRefresh}
+          notify={notify}
+          onAddSingleStudent={(cid) => {
+            setSClassId(cid);
+            setTab('students');
+          }}
+          onOpenStudentLogin={(stu) => openLoginSetupForStudent(stu)}
+        />
+      )}
 
       {isAdmin && tab === 'teachers' && (
         <div className="grid lg:grid-cols-12 gap-6 items-start">
@@ -876,7 +993,8 @@ export function TeachersStudentsModule({
                 />
               </div>
             </div>
-            {isServerAuth && (
+            <div className="p-3.5 rounded-xl bg-blue-50/60 border border-blue-100 space-y-3">
+              <p className="text-xs font-semibold text-blue-900">Firebase Login Credentials</p>
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Portal Username</label>
@@ -885,37 +1003,36 @@ export function TeachersStudentsModule({
                     maxLength={64}
                     value={tUsername}
                     onChange={(e) => setTUsername(e.target.value)}
-                    placeholder="eleanor.t"
-                    className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                    placeholder="teach"
+                    className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg font-mono"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    {editingTeacherId ? 'New Password' : 'Portal Password'}
+                    {editingTeacherId ? 'Add New Password' : 'Password'}
                   </label>
                   <input
                     type="password"
-                    minLength={4}
+                    minLength={6}
                     maxLength={128}
                     value={tPassword}
                     onChange={(e) => setTPassword(e.target.value)}
-                    placeholder={editingTeacherId ? 'Keep current' : 'Optional'}
-                    className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg"
+                    placeholder="Min 6 chars"
+                    className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
                   />
                 </div>
               </div>
-            )}
+            </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                Email {isServerAuth ? '(Optional)' : '(Google Login)'}
+                Google Email (Optional for Google Sign-In)
               </label>
               <input
                 type="email"
-                required={!isServerAuth}
                 maxLength={160}
                 value={tEmail}
                 onChange={(e) => setTEmail(e.target.value)}
-                placeholder="teacher@ica-school.edu"
+                placeholder="teacher@gmail.com"
                 className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg"
               />
             </div>
@@ -945,9 +1062,26 @@ export function TeachersStudentsModule({
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                Authorized Classes ({tAssignedClasses.length} selected)
-              </label>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="block text-xs font-medium text-slate-700">
+                  Authorized Classes ({tAssignedClasses.length} selected)
+                </label>
+                {classes.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTAssignedClasses(
+                        tAssignedClasses.length === classes.length
+                          ? []
+                          : classes.map((c) => c.id).slice(0, 20),
+                      )
+                    }
+                    className="text-[11px] font-semibold text-blue-700 hover:underline"
+                  >
+                    {tAssignedClasses.length === classes.length ? 'Clear All' : 'Select All'}
+                  </button>
+                )}
+              </div>
               <div className="max-h-36 overflow-y-auto border border-slate-200 rounded-lg p-2.5 bg-slate-50 space-y-1.5">
                 {classes.length === 0 ? (
                   <p className="text-xs text-slate-500">Create classes first to assign them.</p>
@@ -1073,7 +1207,7 @@ export function TeachersStudentsModule({
             </div>
 
             <div className="p-3.5 rounded-xl bg-blue-50/60 border border-blue-100 space-y-3">
-              <p className="text-xs font-semibold text-blue-900">Student Login Credentials</p>
+              <p className="text-xs font-semibold text-blue-900">Student Firebase Login</p>
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Username</label>
@@ -1087,48 +1221,33 @@ export function TeachersStudentsModule({
                     className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg font-mono"
                   />
                 </div>
-                {isServerAuth ? (
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      {editingStudentId ? 'New Password' : 'Password'}
-                    </label>
-                    <input
-                      type="password"
-                      minLength={4}
-                      maxLength={128}
-                      value={sPassword}
-                      onChange={(e) => setSPassword(e.target.value)}
-                      placeholder={editingStudentId ? 'Keep current' : 'Min 4 chars'}
-                      className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
-                    />
-                  </div>
-                ) : (
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Access Code</label>
-                    <input
-                      type="text"
-                      maxLength={64}
-                      value={sAccessCode}
-                      onChange={(e) => setSAccessCode(e.target.value)}
-                      placeholder="STU-2026"
-                      className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
-                    />
-                  </div>
-                )}
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    {editingStudentId ? 'New Password' : 'Password'}
+                  </label>
+                  <input
+                    type="password"
+                    minLength={6}
+                    maxLength={128}
+                    value={sPassword}
+                    onChange={(e) => setSPassword(e.target.value)}
+                    placeholder={editingStudentId ? 'Optional' : 'Min 6 chars'}
+                    className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
+                  />
+                </div>
               </div>
             </div>
 
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                Student Email {isServerAuth ? '(Optional)' : '(Google Login)'}
+                Google Email (Optional for Google Sign-In)
               </label>
               <input
                 type="email"
-                required={!isServerAuth}
                 maxLength={160}
                 value={sEmail}
                 onChange={(e) => setSEmail(e.target.value)}
-                placeholder="student@ica-school.edu"
+                placeholder="student@gmail.com"
                 className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg"
               />
             </div>
@@ -1214,60 +1333,72 @@ export function TeachersStudentsModule({
                   .includes(q)
               }
               emptyTitle="No students enrolled"
-              emptyDescription="Enroll students and set their read-only portal username and password."
+              emptyDescription="Enroll students and create their read-only Firebase portal username and password."
             />
           </div>
         </div>
       )}
 
-      {tab === 'credentials' && isServerAuth && (
+      {tab === 'credentials' && (
         <div className="space-y-6">
-          {isAdmin && (
-            <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl p-4">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-lg bg-blue-50 text-blue-700 flex items-center justify-center shrink-0">
+                <ShieldCheck className="w-5 h-5" />
+              </div>
               <div>
-                <p className="text-sm font-semibold text-slate-900">Portal Login Accounts</p>
+                <p className="text-sm font-semibold text-slate-900">
+                  Firebase Authentication &amp; Role Directory
+                </p>
                 <p className="text-xs text-slate-500">
-                  Manage Admin, Teacher, and Student usernames and passwords.
+                  {isAdmin
+                    ? 'Create Admin, Teacher, and Student username/password logins directly in Firebase Auth.'
+                    : 'Create and manage read-only Student portal logins for your assigned classes.'}
                 </p>
               </div>
+            </div>
+            {isAdmin && (
               <button
                 type="button"
                 onClick={() => {
-                  setEditingCredTarget({
-                    linkedEntityId: makeDocId('staff'),
+                  setEditingBindingId(null);
+                  const staffId = makeDocId('staff');
+                  setProvisioningTarget({
+                    linkedEntityId: staffId,
+                    bindingId: `bind_${staffId}`,
                     role: 'ADMIN',
                     displayName: '',
                     classId: '',
                     assignedClassIds: [],
                   });
-                  setCUsername('');
-                  setCPassword('');
-                  setCStatus('active');
+                  setPUsername('');
+                  setPPassword('');
+                  setPStatus('active');
                 }}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg"
               >
-                <Plus className="w-3.5 h-3.5" />
-                Add Staff Login
+                <UserPlus className="w-3.5 h-3.5" />
+                Create Staff Login (Admin / Teacher)
               </button>
-            </div>
-          )}
+            )}
+          </div>
 
-          {studentsWithoutCreds.length > 0 && (
+          {studentsWithoutLogin.length > 0 && (
             <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <p className="text-sm font-semibold text-amber-900">
-                  {studentsWithoutCreds.length} student{studentsWithoutCreds.length > 1 ? 's' : ''} need a login password
+                  {studentsWithoutLogin.length} student{studentsWithoutLogin.length > 1 ? 's' : ''} without a Firebase password login
                 </p>
                 <p className="text-xs text-amber-800">
-                  Click any student below to assign their portal username and password.
+                  Click any student to create their Firebase username and password (min 6 characters).
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
-                {studentsWithoutCreds.slice(0, 6).map((s) => (
+                {studentsWithoutLogin.slice(0, 6).map((s) => (
                   <button
                     key={s.id}
                     type="button"
-                    onClick={() => openCredentialEditorForStudent(s)}
+                    onClick={() => openLoginSetupForStudent(s)}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-amber-900 bg-white border border-amber-300 hover:bg-amber-100 rounded-lg"
                   >
                     <KeyRound className="w-3.5 h-3.5" />
@@ -1279,31 +1410,35 @@ export function TeachersStudentsModule({
           )}
 
           <div className="grid lg:grid-cols-12 gap-6 items-start">
-            {editingCredTarget && (
+            {provisioningTarget && (
               <form
-                onSubmit={handleSaveServerCredential}
+                onSubmit={handleProvisionAccount}
                 className="lg:col-span-4 bg-white border border-slate-200 rounded-xl p-6 space-y-4"
               >
                 <div>
                   <h2 className="text-base font-semibold text-slate-900">
-                    Set Portal Login Credentials
+                    Create Firebase Portal Login
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    {editingCredTarget.displayName || 'New Staff Account'} ({editingCredTarget.role})
+                    {provisioningTarget.displayName || 'New Staff Account'} ({provisioningTarget.role})
                   </p>
                 </div>
-                {isAdmin && editingCredTarget.linkedEntityId.startsWith('staff_') && (
+
+                {isAdmin && provisioningTarget.linkedEntityId.startsWith('staff_') && (
                   <>
                     <div>
                       <label className="block text-xs font-medium text-slate-700 mb-1">Account Role</label>
                       <select
-                        value={editingCredTarget.role}
-                        onChange={(e) =>
-                          setEditingCredTarget({
-                            ...editingCredTarget,
-                            role: e.target.value as UserRole,
-                          })
-                        }
+                        value={provisioningTarget.role}
+                        onChange={(e) => {
+                          const nextRole = e.target.value as UserRole;
+                          setProvisioningTarget({
+                            ...provisioningTarget,
+                            role: nextRole,
+                            assignedClassIds:
+                              nextRole === 'TEACHER' ? classes.map((c) => c.id).slice(0, 20) : [],
+                          });
+                        }}
                         className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg"
                       >
                         <option value="ADMIN">ADMIN</option>
@@ -1316,10 +1451,10 @@ export function TeachersStudentsModule({
                         type="text"
                         required
                         maxLength={120}
-                        value={editingCredTarget.displayName}
+                        value={provisioningTarget.displayName}
                         onChange={(e) =>
-                          setEditingCredTarget({
-                            ...editingCredTarget,
+                          setProvisioningTarget({
+                            ...provisioningTarget,
                             displayName: e.target.value,
                           })
                         }
@@ -1329,39 +1464,109 @@ export function TeachersStudentsModule({
                     </div>
                   </>
                 )}
+
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Username</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Username (or Email)
+                  </label>
                   <input
                     type="text"
                     required
-                    maxLength={64}
-                    value={cUsername}
-                    onChange={(e) => setCUsername(e.target.value)}
-                    placeholder="portal.username"
+                    maxLength={120}
+                    value={pUsername}
+                    onChange={(e) => setPUsername(e.target.value)}
+                    placeholder="admin24 or teach"
                     className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg font-mono"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    {credentials.some((c) => c.linkedEntityId === editingCredTarget.linkedEntityId)
-                      ? 'New Password (leave blank to keep current)'
-                      : 'Password'}
+                    Password (minimum 6 characters)
                   </label>
                   <input
                     type="password"
-                    minLength={4}
+                    required
+                    minLength={6}
                     maxLength={128}
-                    value={cPassword}
-                    onChange={(e) => setCPassword(e.target.value)}
-                    placeholder="Minimum 4 characters"
+                    value={pPassword}
+                    onChange={(e) => setPPassword(e.target.value)}
+                    placeholder="Min 6 characters"
                     className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Account Status</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Status</label>
                   <select
-                    value={cStatus}
-                    onChange={(e) => setCStatus(e.target.value as 'active' | 'suspended')}
+                    value={pStatus}
+                    onChange={(e) => setPStatus(e.target.value as 'active' | 'suspended')}
+                    className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg"
+                  >
+                    <option value="active">Active</option>
+                    <option value="suspended">Suspended</option>
+                  </select>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="flex-1 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-60"
+                  >
+                    {saving ? 'Creating...' : 'Create Login'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProvisioningTarget(null);
+                      setPPassword('');
+                    }}
+                    className="px-3 py-2 text-sm font-medium text-slate-700 bg-slate-100 rounded-lg"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {editingBindingId && (
+              <form
+                onSubmit={handleSaveBinding}
+                className="lg:col-span-4 bg-white border border-slate-200 rounded-xl p-6 space-y-4"
+              >
+                <h2 className="text-base font-semibold text-slate-900">Edit Google / Role Binding</h2>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Registered Email</label>
+                  <input
+                    type="email"
+                    required
+                    value={bEmail}
+                    onChange={(e) => setBEmail(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Portal Username</label>
+                  <input
+                    type="text"
+                    value={bUsername}
+                    onChange={(e) => setBUsername(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Access Code</label>
+                  <input
+                    type="text"
+                    value={bAccessCode}
+                    onChange={(e) => setBAccessCode(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Portal Status</label>
+                  <select
+                    value={bStatus}
+                    onChange={(e) => setBStatus(e.target.value as 'active' | 'suspended')}
                     className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg"
                   >
                     <option value="active">Active</option>
@@ -1372,16 +1577,13 @@ export function TeachersStudentsModule({
                   <button
                     type="submit"
                     disabled={saving}
-                    className="flex-1 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-60"
+                    className="flex-1 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg"
                   >
-                    Save Login
+                    Save Binding
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setEditingCredTarget(null);
-                      setCPassword('');
-                    }}
+                    onClick={() => setEditingBindingId(null)}
                     className="px-3 py-2 text-sm font-medium text-slate-700 bg-slate-100 rounded-lg"
                   >
                     Cancel
@@ -1390,99 +1592,29 @@ export function TeachersStudentsModule({
               </form>
             )}
 
-            <div className={editingCredTarget ? 'lg:col-span-8' : 'lg:col-span-12'}>
+            <div className={provisioningTarget || editingBindingId ? 'lg:col-span-8 space-y-6' : 'lg:col-span-12 space-y-6'}>
               <DataTable
-                data={credentials}
-                columns={credentialCols}
-                searchPlaceholder="Search login accounts by username, name, or role..."
-                searchPredicate={(c, q) =>
-                  `${c.username} ${c.displayName} ${c.role}`.toLowerCase().includes(q)
+                data={userAccounts}
+                columns={userCols}
+                searchPlaceholder="Search active Firebase users by username, email, name, or role..."
+                searchPredicate={(u, q) =>
+                  `${u.username || ''} ${u.email} ${u.displayName} ${u.role}`.toLowerCase().includes(q)
                 }
-                emptyTitle="No login credentials yet"
-                emptyDescription="Add a student or teacher to create their login username and password."
+                emptyTitle="No active Firebase user accounts yet"
+                emptyDescription="Create a teacher, student, or staff login above to provision their Firebase account."
+              />
+
+              <DataTable
+                data={roleBindings}
+                columns={bindingCols}
+                searchPlaceholder="Search Google & profile role bindings..."
+                searchPredicate={(b, q) =>
+                  `${b.email} ${b.portalUsername} ${b.role}`.toLowerCase().includes(q)
+                }
+                emptyTitle="No account bindings yet"
+                emptyDescription="Adding a teacher or student automatically provisions their portal binding."
               />
             </div>
-          </div>
-        </div>
-      )}
-
-      {tab === 'credentials' && !isServerAuth && (
-        <div className="grid lg:grid-cols-12 gap-6 items-start">
-          {editingBindingId && (
-            <form
-              onSubmit={handleSaveBinding}
-              className="lg:col-span-4 bg-white border border-slate-200 rounded-xl p-6 space-y-4"
-            >
-              <h2 className="text-base font-semibold text-slate-900">Edit Portal Credentials</h2>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Registered Email</label>
-                <input
-                  type="email"
-                  required
-                  value={bEmail}
-                  onChange={(e) => setBEmail(e.target.value)}
-                  className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Portal Username</label>
-                <input
-                  type="text"
-                  value={bUsername}
-                  onChange={(e) => setBUsername(e.target.value)}
-                  className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Access Code</label>
-                <input
-                  type="text"
-                  value={bAccessCode}
-                  onChange={(e) => setBAccessCode(e.target.value)}
-                  className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Portal Status</label>
-                <select
-                  value={bStatus}
-                  onChange={(e) => setBStatus(e.target.value as 'active' | 'suspended')}
-                  className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg"
-                >
-                  <option value="active">Active</option>
-                  <option value="suspended">Suspended</option>
-                </select>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="flex-1 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg"
-                >
-                  Save Credentials
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEditingBindingId(null)}
-                  className="px-3 py-2 text-sm font-medium text-slate-700 bg-slate-100 rounded-lg"
-                >
-                  Cancel
-                </button>
-              </div>
-            </form>
-          )}
-
-          <div className={editingBindingId ? 'lg:col-span-8' : 'lg:col-span-12'}>
-            <DataTable
-              data={roleBindings}
-              columns={bindingCols}
-              searchPlaceholder="Search accounts by email, username, or role..."
-              searchPredicate={(b, q) =>
-                `${b.email} ${b.portalUsername} ${b.role}`.toLowerCase().includes(q)
-              }
-              emptyTitle="No account bindings yet"
-              emptyDescription="Adding a teacher or student automatically provisions their portal account binding."
-            />
           </div>
         </div>
       )}

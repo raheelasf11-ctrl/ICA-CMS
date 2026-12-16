@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Pencil, Plus, Trash2 } from 'lucide-react';
+import { ClassDirectoryAndImport } from '../components/ClassDirectoryAndImport';
 import { DataTable, ColumnDef } from '../components/ui/DataTable';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import {
@@ -10,12 +11,13 @@ import {
   updateRecord,
 } from '../lib/schoolService';
 import { clampStr, makeDocId } from '../lib/validation';
-import { AcademicSession, SchoolClass, Subject, Teacher } from '../types/school';
+import { AcademicSession, SchoolClass, Student, Subject, Teacher } from '../types/school';
 
 interface ClassesSubjectsModuleProps {
   classes: SchoolClass[];
   subjects: Subject[];
   teachers: Teacher[];
+  students: Student[];
   sessions: AcademicSession[];
   onRefresh: () => Promise<void>;
   notify: (type: 'success' | 'error', text: string) => void;
@@ -25,11 +27,12 @@ export function ClassesSubjectsModule({
   classes,
   subjects,
   teachers,
+  students,
   sessions,
   onRefresh,
   notify,
 }: ClassesSubjectsModuleProps) {
-  const [tab, setTab] = useState<'classes' | 'subjects' | 'sessions'>('classes');
+  const [tab, setTab] = useState<'directory' | 'classes' | 'subjects' | 'sessions'>('directory');
   const [saving, setSaving] = useState(false);
 
   // Class form state
@@ -382,7 +385,16 @@ export function ClassesSubjectsModule({
 
   return (
     <div className="space-y-6">
-      <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl">
+      <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-xl">
+        <button
+          type="button"
+          onClick={() => setTab('directory')}
+          className={`px-4 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+            tab === 'directory' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          Class Directory &amp; Import (1st–10th)
+        </button>
         <button
           type="button"
           onClick={() => setTab('classes')}
@@ -390,7 +402,7 @@ export function ClassesSubjectsModule({
             tab === 'classes' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'
           }`}
         >
-          Classes (Grade 1–10)
+          Create &amp; Edit Classes
         </button>
         <button
           type="button"
@@ -411,6 +423,16 @@ export function ClassesSubjectsModule({
           Academic Sessions
         </button>
       </div>
+
+      {tab === 'directory' && (
+        <ClassDirectoryAndImport
+          classes={classes}
+          students={students}
+          sessions={sessions}
+          onRefresh={onRefresh}
+          notify={notify}
+        />
+      )}
 
       {tab === 'classes' && (
         <div className="grid lg:grid-cols-12 gap-6 items-start">

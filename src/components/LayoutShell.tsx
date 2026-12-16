@@ -51,7 +51,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'attendance', label: 'Attendance', icon: ClipboardCheck, roles: ['ADMIN', 'TEACHER', 'STUDENT'] },
   { id: 'weekly_diary', label: 'Weekly Diary', icon: NotebookPen, roles: ['ADMIN', 'TEACHER', 'STUDENT'] },
   { id: 'question_papers', label: 'Question Papers', icon: FileText, roles: ['ADMIN', 'TEACHER', 'STUDENT'] },
-  { id: 'tests_marks', label: 'Tests & Marks', icon: FileSpreadsheet, roles: ['ADMIN', 'TEACHER', 'STUDENT'] },
+  { id: 'tests_marks', label: 'Marks & Assessments', icon: FileSpreadsheet, roles: ['ADMIN', 'TEACHER', 'STUDENT'] },
   { id: 'results_reports', label: 'Results & Reports', icon: FileText, roles: ['ADMIN', 'TEACHER', 'STUDENT'] },
   { id: 'lesson_plans', label: 'Lesson Plans', icon: BookOpen, roles: ['ADMIN', 'TEACHER'] },
   { id: 'resources', label: 'Study Resources', icon: FolderOpen, roles: ['ADMIN', 'TEACHER', 'STUDENT'] },
@@ -93,7 +93,7 @@ export function LayoutShell({
 
   const visibleNav = NAV_ITEMS.filter((item) => item.roles.includes(activeRole)).map((item) =>
     item.id === 'teachers_students' && activeRole === 'TEACHER'
-      ? { ...item, label: 'Student Accounts' }
+      ? { ...item, label: 'Class & Student Directory' }
       : item,
   );
   const currentNav = visibleNav.find((item) => item.id === activeSection) || visibleNav[0];

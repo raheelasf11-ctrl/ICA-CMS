@@ -7,8 +7,7 @@ import { ToastContainer, ToastMessage } from './components/ui/Toast';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import {
   fetchCollection,
-  fetchPortalCredentials,
-  seedServerSchoolData,
+  fetchDocument,
 } from './lib/schoolService';
 import { seedSampleSchoolData } from './lib/seedData';
 import { AttendanceModule } from './modules/AttendanceModule';
@@ -31,7 +30,6 @@ import {
   LessonPlan,
   MarkRecord,
   NoticeItem,
-  PortalCredentialSummary,
   QuestionPaper,
   ReportDocument,
   ResultSummary,
@@ -45,11 +43,12 @@ import {
   Teacher,
   TestItem,
   TimetableEntry,
+  UserAccount,
   WeeklyDiary,
 } from './types/school';
 
 function SchoolWorkspace() {
-  const { userAccount, authMode, authReady, activeRole, refreshAccount } = useAuth();
+  const { userAccount, authReady, activeRole, refreshAccount } = useAuth();
   const [activeSection, setActiveSection] = useState<NavSectionId>('overview');
   const [loading, setLoading] = useState(false);
   const [seeding, setSeeding] = useState(false);
@@ -64,7 +63,7 @@ function SchoolWorkspace() {
   const [teachers, setTeachers] = useState<Teacher[]>([]);
   const [students, setStudents] = useState<Student[]>([]);
   const [roleBindings, setRoleBindings] = useState<RoleBinding[]>([]);
-  const [credentials, setCredentials] = useState<PortalCredentialSummary[]>([]);
+  const [userAccounts, setUserAccounts] = useState<UserAccount[]>([]);
   const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
   const [diaries, setDiaries] = useState<WeeklyDiary[]>([]);
   const [papers, setPapers] = useState<QuestionPaper[]>([]);
@@ -110,7 +109,7 @@ function SchoolWorkspace() {
           tchList,
           stuList,
           bindList,
-          credList,
+          acctList,
           attList,
           diaryList,
           paperList,
@@ -127,7 +126,7 @@ function SchoolWorkspace() {
           fetchCollection<Teacher>('teachers', [], 150),
           fetchCollection<Student>('students', [], 200),
           fetchCollection<RoleBinding>('role_bindings', [], 200),
-          authMode === 'server' ? fetchPortalCredentials() : Promise.resolve([]),
+          fetchCollection<UserAccount>('users', [], 200),
           fetchCollection<AttendanceRecord>('attendance', [], 200),
           fetchCollection<WeeklyDiary>('weekly_diaries', [], 150),
           fetchCollection<QuestionPaper>('question_papers', [], 150),
@@ -144,7 +143,7 @@ function SchoolWorkspace() {
         setTeachers(tchList);
         setStudents(stuList);
         setRoleBindings(bindList);
-        setCredentials(credList);
+        setUserAccounts(acctList);
         setAttendance(attList);
         setDiaries(diaryList);
         setPapers(paperList);
@@ -159,22 +158,26 @@ function SchoolWorkspace() {
         setActivityLogs(logList);
       } else if (userAccount.role === 'TEACHER') {
         const assignedIds = userAccount.assignedClassIds.slice(0, 10);
-        const [tchList, ttList, notList, credList] = await Promise.all([
-          fetchCollection<Teacher>('teachers', [where('email', '==', userAccount.email)], 5),
+        const [tchDoc, ttList, notList] = await Promise.all([
+          userAccount.linkedEntityId
+            ? fetchDocument<Teacher>('teachers', userAccount.linkedEntityId)
+            : Promise.resolve(null),
           fetchCollection<TimetableEntry>('timetables', [], 200),
           fetchCollection<NoticeItem>('notices', [], 100),
-          authMode === 'server' ? fetchPortalCredentials() : Promise.resolve([]),
         ]);
+        const tchList = tchDoc
+          ? [tchDoc]
+          : await fetchCollection<Teacher>('teachers', [where('email', '==', userAccount.email)], 5);
         setTeachers(tchList);
         setTimetables(ttList);
         setNotices(notList);
-        setCredentials(credList);
 
-        if (assignedIds.length > 0 || authMode === 'server') {
-          const classConstraints = assignedIds.length > 0 ? [where('classId', 'in', assignedIds)] : [];
+        if (assignedIds.length > 0) {
+          const classConstraints = [where('classId', 'in', assignedIds)];
           const [
             stuList,
             bindList,
+            acctList,
             attList,
             diaryList,
             paperList,
@@ -186,11 +189,12 @@ function SchoolWorkspace() {
             planList,
           ] = await Promise.all([
             fetchCollection<Student>('students', classConstraints, 200),
-            authMode === 'server'
-              ? fetchCollection<RoleBinding>('role_bindings', [], 200)
-              : assignedIds.length > 0
-                ? fetchCollection<RoleBinding>('role_bindings', [where('classId', 'in', assignedIds)], 200)
-                : Promise.resolve([]),
+            fetchCollection<RoleBinding>('role_bindings', [where('classId', 'in', assignedIds)], 200),
+            fetchCollection<UserAccount>(
+              'users',
+              [where('role', '==', 'STUDENT'), where('classId', 'in', assignedIds)],
+              200,
+            ),
             fetchCollection<AttendanceRecord>('attendance', classConstraints, 200),
             fetchCollection<WeeklyDiary>('weekly_diaries', classConstraints, 150),
             fetchCollection<QuestionPaper>('question_papers', classConstraints, 150),
@@ -203,6 +207,7 @@ function SchoolWorkspace() {
           ]);
           setStudents(stuList);
           setRoleBindings(bindList);
+          setUserAccounts(acctList);
           setAttendance(attList);
           setDiaries(diaryList);
           setPapers(paperList);
@@ -217,7 +222,7 @@ function SchoolWorkspace() {
         const stuId = userAccount.linkedEntityId;
         const stuClassId = userAccount.classId;
         const [
-          stuList,
+          stuDoc,
           attList,
           markList,
           resList,
@@ -231,7 +236,7 @@ function SchoolWorkspace() {
           notGeneralList,
           notClassList,
         ] = await Promise.all([
-          fetchCollection<Student>('students', [where('email', '==', userAccount.email)], 5),
+          stuId ? fetchDocument<Student>('students', stuId) : Promise.resolve(null),
           fetchCollection<AttendanceRecord>('attendance', [where('studentId', '==', stuId)], 200),
           fetchCollection<MarkRecord>(
             'marks',
@@ -248,7 +253,7 @@ function SchoolWorkspace() {
             [where('studentId', '==', stuId), where('published', '==', true)],
             50,
           ),
-          authMode === 'server' || !stuClassId
+          !stuClassId
             ? Promise.resolve([])
             : fetchCollection<ReportDocument>(
                 'reports',
@@ -295,7 +300,7 @@ function SchoolWorkspace() {
             [where('published', '==', true), where('targetAudience', 'in', ['All', 'Students'])],
             60,
           ),
-          authMode === 'server' || !stuClassId
+          !stuClassId
             ? Promise.resolve([])
             : fetchCollection<NoticeItem>(
                 'notices',
@@ -315,6 +320,10 @@ function SchoolWorkspace() {
           new Map([...notGeneralList, ...notClassList].map((item) => [item.id, item])).values(),
         );
 
+        const stuList = stuDoc
+          ? [stuDoc]
+          : await fetchCollection<Student>('students', [where('email', '==', userAccount.email)], 5);
+
         setStudents(stuList);
         setAttendance(attList);
         setMarks(markList);
@@ -332,7 +341,7 @@ function SchoolWorkspace() {
     } finally {
       setLoading(false);
     }
-  }, [userAccount, authMode, notify]);
+  }, [userAccount, notify]);
 
   useEffect(() => {
     if (authReady && userAccount) {
@@ -364,11 +373,7 @@ function SchoolWorkspace() {
     if (!userAccount || userAccount.role !== 'ADMIN') return;
     setSeeding(true);
     try {
-      if (authMode === 'server') {
-        await seedServerSchoolData();
-      } else {
-        await seedSampleSchoolData(userAccount.uid, userAccount.email);
-      }
+      await seedSampleSchoolData(userAccount.uid, userAccount.email);
       await refreshAccount();
       notify('success', 'Sample Grades 5–10 school data loaded successfully.');
       await loadSchoolData();
@@ -436,6 +441,7 @@ function SchoolWorkspace() {
               classes={classes}
               subjects={subjects}
               teachers={teachers}
+              students={students}
               sessions={sessions}
               onRefresh={loadSchoolData}
               notify={notify}
@@ -449,7 +455,7 @@ function SchoolWorkspace() {
                 students={students}
                 classes={classes}
                 roleBindings={roleBindings}
-                credentials={credentials}
+                userAccounts={userAccounts}
                 onRefresh={loadSchoolData}
                 notify={notify}
               />

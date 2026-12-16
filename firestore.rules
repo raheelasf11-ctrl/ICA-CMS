@@ -27,11 +27,15 @@ service cloud.firestore {
     }
 
     function isSignedIn() {
-      return request.auth != null && request.auth.token.email_verified == true;
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
     }
 
     function isBootstrappedAdmin() {
-      return isSignedIn() && request.auth.token.email.lower() == 'raheelasf11@gmail.com';
+      return isVerifiedEmail() && request.auth.token.email.lower() == 'raheelasf11@gmail.com';
     }
 
     function hasUserDoc() {
@@ -103,11 +107,12 @@ service cloud.firestore {
           'bindingId', 'assignedClassIds', 'classId', 'status', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'uid', 'email', 'displayName', 'role', 'linkedEntityId',
+          'uid', 'email', 'username', 'displayName', 'role', 'linkedEntityId',
           'bindingId', 'assignedClassIds', 'classId', 'status', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.uid) &&
         isStr(data.email, 3, 160) &&
+        (!('username' in data) || isOptStr(data.username, 64)) &&
         isStr(data.displayName, 1, 120) &&
         data.role in ['ADMIN', 'TEACHER', 'STUDENT'] &&
         isValidId(data.linkedEntityId) &&
@@ -379,7 +384,7 @@ service cloud.firestore {
           'teacherId', 'teacherName', 'createdAt', 'updatedAt'
         ]) &&
         isStr(data.title, 2, 140) &&
-        data.testType in ['Weekly', 'Monthly', 'Chapter-wise', 'Term'] &&
+        data.testType in ['Daily Test', 'Assessment 1', 'Assessment 2', 'Final Paper', 'Weekly', 'Monthly', 'Chapter-wise', 'Term'] &&
         isValidId(data.classId) &&
         isOptStr(data.className, 80) &&
         isValidId(data.subjectId) &&
@@ -620,13 +625,28 @@ service cloud.firestore {
 
     // 1. Users Collection (Strict Self-Assignment Guard & PII Isolation)
     match /users/{userId} {
-      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
-      allow list: if isAdmin();
+      allow get: if isSignedIn() && isValidId(userId) && (
+        request.auth.uid == userId ||
+        isAdmin() ||
+        (existing().role == 'STUDENT' && isTeacherForClass(existing().classId))
+      );
+      allow list: if isAdmin() || (
+        isTeacher() &&
+        resource.data.role == 'STUDENT' &&
+        (resource.data.classId in currentUser().assignedClassIds)
+      );
       allow create: if isSignedIn() && isValidId(userId) &&
         isValidUserAccount(incoming()) &&
         hasCreatedTimestamps(incoming()) &&
-        incoming().uid == request.auth.uid && (
+        incoming().uid == userId && (
           isAdmin() ||
+          (
+            isTeacher() &&
+            incoming().role == 'STUDENT' &&
+            incoming().assignedClassIds.size() == 0 &&
+            isTeacherForClass(incoming().classId) &&
+            incoming().status in ['active', 'suspended']
+          ) ||
           (
             userId == request.auth.uid &&
             isBootstrappedAdmin() &&
@@ -635,6 +655,7 @@ service cloud.firestore {
           ) ||
           (
             userId == request.auth.uid &&
+            isVerifiedEmail() &&
             exists(/databases/$(database)/documents/role_bindings/$(incoming().bindingId)) &&
             get(/databases/$(database)/documents/role_bindings/$(incoming().bindingId)).data.email.lower() == request.auth.token.email.lower() &&
             get(/databases/$(database)/documents/role_bindings/$(incoming().bindingId)).data.role == incoming().role &&
@@ -647,8 +668,20 @@ service cloud.firestore {
       allow update: if isSignedIn() && isValidId(userId) &&
         isValidUserAccount(incoming()) &&
         hasUpdatedTimestamps(incoming()) &&
-        incoming().uid == existing().uid &&
-        isAdmin();
+        incoming().uid == existing().uid && (
+          isAdmin() ||
+          (
+            existing().role == 'STUDENT' &&
+            incoming().role == 'STUDENT' &&
+            incoming().linkedEntityId == existing().linkedEntityId &&
+            incoming().assignedClassIds.size() == 0 &&
+            isTeacherForClass(existing().classId) &&
+            isTeacherForClass(incoming().classId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'classId', 'displayName', 'email', 'username', 'status', 'updatedAt'
+            ])
+          )
+        );
       allow delete: if isValidId(userId) && isAdmin();
     }
 

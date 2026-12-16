@@ -276,17 +276,24 @@ export function OverviewDashboard({
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
-              onClick={() => onNavigate('attendance')}
+              onClick={() => onNavigate('tests_marks')}
               className="px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap"
             >
-              Mark Attendance
+              Marks &amp; Assessments
             </button>
             <button
               type="button"
-              onClick={() => onNavigate('question_papers')}
+              onClick={() => onNavigate('teachers_students')}
               className="px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
             >
-              New Question Paper
+              Class Directory (1st–10th)
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('attendance')}
+              className="px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
+            >
+              Mark Attendance
             </button>
           </div>
         </div>
