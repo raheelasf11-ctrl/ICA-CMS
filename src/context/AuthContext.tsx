@@ -74,12 +74,6 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
-function portalLabelForRole(role: UserRole): string {
-  if (role === 'ADMIN') return 'Admin Office';
-  if (role === 'TEACHER') return 'Teacher Portal';
-  return 'Student Portal';
-}
-
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [userAccount, setUserAccount] = useState<UserAccount | null>(null);
@@ -89,73 +83,278 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [previewTeacherId, setPreviewTeacherId] = useState<string>('');
   const [previewStudentId, setPreviewStudentId] = useState<string>('');
   const requestedPortalRef = useRef<UserRole | null>(null);
+  const resolveSeqRef = useRef(0);
 
-  const resolveFirebaseAccount = async (user: User | null) => {
+  const ensureRoleLinkedRecords = async (params: {
+    user: User;
+    role: UserRole;
+    linkedEntityId: string;
+    bindingId: string;
+    cleanUsername: string;
+    displayName: string;
+    safeEmail: string;
+    existingAssignedClassIds?: string[];
+    existingClassId?: string;
+  }): Promise<{ assignedClassIds: string[]; classId: string }> => {
+    const {
+      user,
+      role,
+      linkedEntityId,
+      bindingId,
+      cleanUsername,
+      displayName,
+      safeEmail,
+      existingAssignedClassIds = [],
+      existingClassId = '',
+    } = params;
+
+    let assignedClassIds = role === 'TEACHER' ? existingAssignedClassIds.slice(0, 20) : [];
+    let studentClassId = role === 'STUDENT' ? existingClassId : '';
+
+    try {
+      if (role === 'TEACHER' || role === 'STUDENT') {
+        const clsSnap = await getDocs(query(collection(db, 'classes'), limit(20)));
+        const classList = clsSnap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as SchoolClass)
+          .sort((a, b) => (a.gradeLevel || 0) - (b.gradeLevel || 0));
+
+        if (role === 'TEACHER') {
+          if (assignedClassIds.length === 0 && classList.length > 0) {
+            assignedClassIds = classList.map((c) => c.id).slice(0, 20);
+          }
+          const tchRef = doc(db, 'teachers', linkedEntityId);
+          const tchSnap = await getDoc(tchRef);
+          if (!tchSnap.exists()) {
+            await setDoc(
+              tchRef,
+              withCreateTimestamps({
+                fullName: displayName,
+                employeeCode: clampStr(`TCH_${cleanUsername}`.toUpperCase(), 32),
+                email: safeEmail,
+                phone: '',
+                qualification: '',
+                specialization: 'General',
+                assignedClassIds,
+                assignedSubjectIds: [],
+                joinDate: todayIsoDate(),
+                status: 'active',
+              }),
+            );
+          }
+        } else if (role === 'STUDENT') {
+          if (!studentClassId && classList.length > 0) {
+            studentClassId = classList[0].id;
+          }
+          if (studentClassId) {
+            const targetClass = classList.find((c) => c.id === studentClassId) || classList[0];
+            const stuRef = doc(db, 'students', linkedEntityId);
+            const stuSnap = await getDoc(stuRef);
+            if (!stuSnap.exists()) {
+              await setDoc(
+                stuRef,
+                withCreateTimestamps({
+                  fullName: displayName,
+                  admissionNo: clampStr(`ADM-${user.uid.slice(0, 6).toUpperCase()}`, 40),
+                  rollNo: '01',
+                  classId: studentClassId,
+                  className: targetClass?.name || 'Grade 1',
+                  section: targetClass?.section || 'A',
+                  guardianName: '',
+                  guardianPhone: '',
+                  email: safeEmail,
+                  portalUsername: cleanUsername,
+                  dateOfBirth: '',
+                  gender: 'Male',
+                  status: 'active',
+                }),
+              );
+            }
+          }
+        }
+      }
+
+      const bindRef = doc(db, 'role_bindings', bindingId);
+      const bindSnap = await getDoc(bindRef);
+      const accessCode = role === 'ADMIN' ? 'ADM-2026' : role === 'TEACHER' ? 'TCH-2026' : 'STU-2026';
+      if (!bindSnap.exists()) {
+        await setDoc(
+          bindRef,
+          withCreateTimestamps({
+            email: safeEmail,
+            role,
+            linkedEntityId,
+            assignedClassIds,
+            classId: studentClassId,
+            portalUsername: cleanUsername,
+            accessCode,
+            status: 'active',
+          }),
+        );
+      } else {
+        await updateDoc(
+          bindRef,
+          withUpdateTimestamp({
+            role,
+            linkedEntityId,
+            assignedClassIds,
+            classId: studentClassId,
+            portalUsername: cleanUsername,
+            accessCode,
+            status: 'active',
+          }),
+        );
+      }
+    } catch (secondaryErr) {
+      console.warn('Secondary profile setup skipped:', secondaryErr);
+    }
+
+    return { assignedClassIds, classId: studentClassId };
+  };
+
+  const resolveFirebaseAccount = async (user: User | null, explicitPortalOverride?: UserRole) => {
+    const seq = ++resolveSeqRef.current;
+
     if (!user) {
       setUserAccount(null);
       setPreviewRole(null);
+      setPreviewTeacherId('');
+      setPreviewStudentId('');
       setAuthReady(true);
       return;
     }
 
     const email = (user.email || '').toLowerCase();
-    const expectedPortal = requestedPortalRef.current;
-    requestedPortalRef.current = null;
+    const expectedPortal = explicitPortalOverride || requestedPortalRef.current;
+    if (explicitPortalOverride || requestedPortalRef.current) {
+      requestedPortalRef.current = null;
+    }
 
     setAuthError(null);
 
     try {
       const userRef = doc(db, 'users', user.uid);
       const userSnap = await getDoc(userRef);
+      if (seq !== resolveSeqRef.current) return;
 
       let resolvedAccount: UserAccount | null = null;
-      let newlyAutoCreated = false;
 
       if (userSnap.exists()) {
         const data = { id: userSnap.id, ...(userSnap.data() as Record<string, unknown>) } as UserAccount;
         if (data.status === 'suspended') {
           await signOut(auth).catch(() => undefined);
+          if (seq !== resolveSeqRef.current) return;
           setAuthError('This school account has been suspended by the Administrator.');
           setUserAccount(null);
           setAuthReady(true);
           return;
         }
-        resolvedAccount = data;
-      } else if (email === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase() && user.emailVerified) {
-        const newAdmin: Omit<UserAccount, 'id' | 'createdAt' | 'updatedAt'> = {
-          uid: user.uid,
-          email,
-          username: 'admin',
-          displayName: clampStr(user.displayName || 'School Administrator', 120),
-          role: 'ADMIN',
-          linkedEntityId: 'admin_root',
-          bindingId: 'admin_root_binding',
-          assignedClassIds: [],
-          classId: '',
-          status: 'active',
-        };
-        await setDoc(userRef, withCreateTimestamps(newAdmin));
-        resolvedAccount = { id: user.uid, ...newAdmin };
-        newlyAutoCreated = true;
+
+        // Respect the role card selected on the login screen whenever user explicitly signs in
+        if (expectedPortal && data.role !== expectedPortal) {
+          const prefix =
+            expectedPortal === 'ADMIN' ? 'adm' : expectedPortal === 'TEACHER' ? 'tch' : 'stu';
+          const nextLinkedEntityId = sanitizeId(`${prefix}_${user.uid}`);
+          const nextBindingId = sanitizeId(`bind_${nextLinkedEntityId}`);
+          const cleanUsername =
+            clampStr(data.username || (email ? email.split('@')[0] : user.uid.slice(0, 8)), 64) ||
+            'user';
+          const displayName = clampStr(
+            data.displayName || user.displayName || cleanUsername || email || 'School User',
+            120,
+          );
+          const safeEmail = clampStr(
+            email || data.email || `${cleanUsername}@ica-school.local`,
+            160,
+          );
+
+          await updateDoc(
+            userRef,
+            withUpdateTimestamp({
+              role: expectedPortal,
+              linkedEntityId: nextLinkedEntityId,
+              bindingId: nextBindingId,
+              assignedClassIds: [],
+              classId: '',
+            }),
+          );
+          if (seq !== resolveSeqRef.current) return;
+
+          const { assignedClassIds, classId } = await ensureRoleLinkedRecords({
+            user,
+            role: expectedPortal,
+            linkedEntityId: nextLinkedEntityId,
+            bindingId: nextBindingId,
+            cleanUsername,
+            displayName,
+            safeEmail,
+          });
+          if (seq !== resolveSeqRef.current) return;
+
+          if (
+            (expectedPortal === 'TEACHER' && assignedClassIds.length > 0) ||
+            (expectedPortal === 'STUDENT' && classId)
+          ) {
+            await updateDoc(
+              userRef,
+              withUpdateTimestamp({
+                assignedClassIds,
+                classId,
+              }),
+            ).catch(() => undefined);
+          }
+
+          resolvedAccount = {
+            ...data,
+            role: expectedPortal,
+            linkedEntityId: nextLinkedEntityId,
+            bindingId: nextBindingId,
+            assignedClassIds,
+            classId,
+          };
+        } else {
+          resolvedAccount = data;
+          if (data.role === 'TEACHER' && (!data.assignedClassIds || data.assignedClassIds.length === 0)) {
+            const clsSnap = await getDocs(query(collection(db, 'classes'), limit(20)));
+            if (seq !== resolveSeqRef.current) return;
+            const allIds = clsSnap.docs.map((d) => d.id).slice(0, 20);
+            if (allIds.length > 0) {
+              await updateDoc(userRef, withUpdateTimestamp({ assignedClassIds: allIds })).catch(
+                () => undefined,
+              );
+              resolvedAccount = { ...resolvedAccount, assignedClassIds: allIds };
+            }
+          }
+        }
       } else {
-        // Check if an Admin/Teacher pre-created a role_binding for this email
+        // Check if an Admin/Teacher pre-created a matching role_binding for this email
         if (email) {
           const bindQ = query(
             collection(db, 'role_bindings'),
             where('email', '==', email),
-            limit(1),
+            limit(5),
           );
           const bindSnap = await getDocs(bindQ);
-          if (!bindSnap.empty) {
-            const bDoc = bindSnap.docs[0];
-            const binding = { id: bDoc.id, ...(bDoc.data() as Record<string, unknown>) } as RoleBinding;
+          if (seq !== resolveSeqRef.current) return;
+
+          const matchingBindingDoc = expectedPortal
+            ? bindSnap.docs.find((d) => (d.data() as RoleBinding).role === expectedPortal)
+            : bindSnap.docs[0];
+
+          if (matchingBindingDoc) {
+            const binding = {
+              id: matchingBindingDoc.id,
+              ...(matchingBindingDoc.data() as Record<string, unknown>),
+            } as RoleBinding;
+
             if (binding.status !== 'active') {
               await signOut(auth).catch(() => undefined);
+              if (seq !== resolveSeqRef.current) return;
               setAuthError('Your school portal access is currently inactive. Contact the school office.');
               setUserAccount(null);
               setAuthReady(true);
               return;
             }
+
             const linkedAccount: Omit<UserAccount, 'id' | 'createdAt' | 'updatedAt'> = {
               uid: user.uid,
               email,
@@ -163,25 +362,40 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               displayName: clampStr(user.displayName || binding.portalUsername || email, 120),
               role: binding.role,
               linkedEntityId: binding.linkedEntityId,
-              bindingId: bDoc.id,
+              bindingId: matchingBindingDoc.id,
               assignedClassIds: binding.assignedClassIds || [],
               classId: binding.classId || '',
               status: 'active',
             };
             await setDoc(userRef, withCreateTimestamps(linkedAccount));
+            if (seq !== resolveSeqRef.current) return;
             resolvedAccount = { id: user.uid, ...linkedAccount };
           }
         }
 
-        // Auto-create Firestore profile with the role selected on the login screen if still missing
+        // Auto-create Firestore profile with the selected login portal role if still missing
         if (!resolvedAccount) {
-          const chosenRole: UserRole = expectedPortal || readPersistedPortalRole() || 'TEACHER';
-          const prefix = chosenRole === 'ADMIN' ? 'adm' : chosenRole === 'TEACHER' ? 'tch' : 'stu';
-          const linkedEntityId = sanitizeId(`${prefix}_${user.uid}`);
-          const bindingId = sanitizeId(`bind_${linkedEntityId}`);
+          const fallbackDefaultRole: UserRole =
+            email === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase() ? 'ADMIN' : 'ADMIN';
+          const chosenRole: UserRole =
+            expectedPortal || readPersistedPortalRole() || fallbackDefaultRole;
+          const prefix =
+            chosenRole === 'ADMIN' ? 'adm' : chosenRole === 'TEACHER' ? 'tch' : 'stu';
+          const linkedEntityId =
+            chosenRole === 'ADMIN' && email === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()
+              ? 'admin_root'
+              : sanitizeId(`${prefix}_${user.uid}`);
+          const bindingId =
+            linkedEntityId === 'admin_root'
+              ? 'admin_root_binding'
+              : sanitizeId(`bind_${linkedEntityId}`);
           const fallbackName = email ? email.split('@')[0] : user.uid.slice(0, 8);
-          const cleanUsername = clampStr(fallbackName.replace(/[^a-zA-Z0-9_.-]/g, ''), 64) || 'user';
-          const displayName = clampStr(user.displayName || cleanUsername || email || 'School User', 120);
+          const cleanUsername =
+            clampStr(fallbackName.replace(/[^a-zA-Z0-9_.-]/g, ''), 64) || 'user';
+          const displayName = clampStr(
+            user.displayName || cleanUsername || email || 'School User',
+            120,
+          );
           const safeEmail = clampStr(email || `${cleanUsername}@ica-school.local`, 160);
 
           const baseAccount: Omit<UserAccount, 'id' | 'createdAt' | 'updatedAt'> = {
@@ -198,108 +412,49 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           };
 
           await setDoc(userRef, withCreateTimestamps(baseAccount));
+          if (seq !== resolveSeqRef.current) return;
           resolvedAccount = { id: user.uid, ...baseAccount };
-          newlyAutoCreated = true;
 
-          // Provision linked Teacher / Student / RoleBinding record so dashboard features work immediately
-          try {
-            let assignedClassIds: string[] = [];
-            let studentClassId = '';
-            let studentClassName = '';
-            let studentSection = 'A';
+          const { assignedClassIds, classId } = await ensureRoleLinkedRecords({
+            user,
+            role: chosenRole,
+            linkedEntityId,
+            bindingId,
+            cleanUsername,
+            displayName,
+            safeEmail,
+          });
+          if (seq !== resolveSeqRef.current) return;
 
-            if (chosenRole === 'TEACHER' || chosenRole === 'STUDENT') {
-              const clsSnap = await getDocs(query(collection(db, 'classes'), limit(20)));
-              const classList = clsSnap.docs
-                .map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as SchoolClass)
-                .sort((a, b) => (a.gradeLevel || 0) - (b.gradeLevel || 0));
-
-              if (chosenRole === 'TEACHER') {
-                assignedClassIds = classList.map((c) => c.id).slice(0, 20);
-                if (assignedClassIds.length > 0) {
-                  await updateDoc(userRef, withUpdateTimestamp({ assignedClassIds }));
-                  resolvedAccount = { ...resolvedAccount, assignedClassIds };
-                }
-                await setDoc(
-                  doc(db, 'teachers', linkedEntityId),
-                  withCreateTimestamps({
-                    fullName: displayName,
-                    employeeCode: clampStr(`TCH_${cleanUsername}`.toUpperCase(), 32),
-                    email: safeEmail,
-                    phone: '',
-                    qualification: '',
-                    specialization: 'General',
-                    assignedClassIds,
-                    assignedSubjectIds: [],
-                    joinDate: todayIsoDate(),
-                    status: 'active',
-                  }),
-                );
-              } else if (chosenRole === 'STUDENT' && classList.length > 0) {
-                const firstClass = classList[0];
-                studentClassId = firstClass.id;
-                studentClassName = firstClass.name || 'Grade 1';
-                studentSection = firstClass.section || 'A';
-                await updateDoc(userRef, withUpdateTimestamp({ classId: studentClassId }));
-                resolvedAccount = { ...resolvedAccount, classId: studentClassId };
-
-                await setDoc(
-                  doc(db, 'students', linkedEntityId),
-                  withCreateTimestamps({
-                    fullName: displayName,
-                    admissionNo: clampStr(`ADM-${user.uid.slice(0, 6).toUpperCase()}`, 40),
-                    rollNo: '01',
-                    classId: studentClassId,
-                    className: studentClassName,
-                    section: studentSection,
-                    guardianName: '',
-                    guardianPhone: '',
-                    email: safeEmail,
-                    portalUsername: cleanUsername,
-                    dateOfBirth: '',
-                    gender: 'Male',
-                    status: 'active',
-                  }),
-                );
-              }
-            }
-
-            await setDoc(
-              doc(db, 'role_bindings', bindingId),
-              withCreateTimestamps({
-                email: safeEmail,
-                role: chosenRole,
-                linkedEntityId,
-                assignedClassIds: chosenRole === 'TEACHER' ? assignedClassIds : [],
-                classId: chosenRole === 'STUDENT' ? studentClassId : '',
-                portalUsername: cleanUsername,
-                accessCode:
-                  chosenRole === 'ADMIN'
-                    ? 'ADM-2026'
-                    : chosenRole === 'TEACHER'
-                      ? 'TCH-2026'
-                      : 'STU-2026',
-                status: 'active',
+          if (
+            (chosenRole === 'TEACHER' && assignedClassIds.length > 0) ||
+            (chosenRole === 'STUDENT' && classId)
+          ) {
+            await updateDoc(
+              userRef,
+              withUpdateTimestamp({
+                assignedClassIds,
+                classId,
               }),
-            );
-          } catch (secondaryErr) {
-            console.warn('Secondary profile setup skipped:', secondaryErr);
+            ).catch(() => undefined);
+            resolvedAccount = {
+              ...resolvedAccount,
+              assignedClassIds,
+              classId,
+            };
           }
         }
       }
 
-      if (!newlyAutoCreated && expectedPortal && resolvedAccount.role !== expectedPortal) {
-        const label = portalLabelForRole(resolvedAccount.role);
-        await signOut(auth).catch(() => undefined);
-        setUserAccount(null);
-        setAuthError(`This account belongs to the ${label}. Please select the ${label} tab to sign in.`);
-        setAuthReady(true);
-        return;
-      }
-
+      if (seq !== resolveSeqRef.current) return;
+      persistPortalRole(resolvedAccount.role);
+      setPreviewRole(null);
+      setPreviewTeacherId('');
+      setPreviewStudentId('');
       setUserAccount(resolvedAccount);
       setAuthReady(true);
     } catch (error) {
+      if (seq !== resolveSeqRef.current) return;
       try {
         handleFirestoreError(error, OperationType.GET, `users/${user.uid}`);
       } catch (e) {
@@ -337,7 +492,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       requestedPortalRef.current = null;
     }
     try {
-      await signInWithEmailAndPassword(auth, authEmail, password);
+      const cred = await signInWithEmailAndPassword(auth, authEmail, password);
+      if (portalRole) {
+        await resolveFirebaseAccount(cred.user, portalRole);
+      }
     } catch (error) {
       requestedPortalRef.current = null;
       const friendly = formatFirebaseAuthError(error, 'login');
@@ -355,7 +513,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       requestedPortalRef.current = null;
     }
     try {
-      await signInWithPopup(auth, googleProvider);
+      const cred = await signInWithPopup(auth, googleProvider);
+      if (preferredPortal) {
+        await resolveFirebaseAccount(cred.user, preferredPortal);
+      }
     } catch (error) {
       requestedPortalRef.current = null;
       setAuthError(formatFirebaseAuthError(error, 'login'));

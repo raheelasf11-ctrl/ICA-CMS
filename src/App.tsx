@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { orderBy, where } from 'firebase/firestore';
+import { ClassDirectoryAndImport } from './components/ClassDirectoryAndImport';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LayoutShell, NavSectionId } from './components/LayoutShell';
 import { LoginPortal } from './components/LoginPortal';
@@ -349,10 +350,17 @@ function SchoolWorkspace() {
     }
   }, [authReady, userAccount, loadSchoolData]);
 
+  useEffect(() => {
+    if (userAccount?.uid) {
+      setActiveSection('overview');
+    }
+  }, [userAccount?.uid, userAccount?.role]);
+
   // Guard section navigation if role changes in Admin Preview Mode
   useEffect(() => {
     if (activeRole === 'STUDENT') {
       const blocked: NavSectionId[] = [
+        'manage_students',
         'classes_subjects',
         'teachers_students',
         'lesson_plans',
@@ -435,6 +443,18 @@ function SchoolWorkspace() {
               seeding={seeding}
             />
           )}
+
+          {activeSection === 'manage_students' &&
+            (activeRole === 'ADMIN' || activeRole === 'TEACHER') && (
+              <ClassDirectoryAndImport
+                classes={classes}
+                students={students}
+                sessions={sessions}
+                onRefresh={loadSchoolData}
+                notify={notify}
+                onAddSingleStudent={() => setActiveSection('teachers_students')}
+              />
+            )}
 
           {activeSection === 'classes_subjects' && activeRole === 'ADMIN' && (
             <ClassesSubjectsModule

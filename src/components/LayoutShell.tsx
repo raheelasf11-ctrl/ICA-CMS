@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   Bell,
   BookOpen,
+  BookOpenCheck,
   Calendar,
   CalendarDays,
   ClipboardCheck,
@@ -10,12 +11,15 @@ import {
   FolderOpen,
   GraduationCap,
   LayoutDashboard,
+  Lock,
   LogOut,
   Megaphone,
   Menu,
   NotebookPen,
   Settings,
   Shield,
+  ShieldCheck,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react';
@@ -24,6 +28,7 @@ import { NoticeItem, SchoolGeneralSettings, Student, Teacher, UserRole } from '.
 
 export type NavSectionId =
   | 'overview'
+  | 'manage_students'
   | 'classes_subjects'
   | 'teachers_students'
   | 'attendance'
@@ -46,6 +51,12 @@ export interface NavItem {
 
 export const NAV_ITEMS: NavItem[] = [
   { id: 'overview', label: 'Dashboard', icon: LayoutDashboard, roles: ['ADMIN', 'TEACHER', 'STUDENT'] },
+  {
+    id: 'manage_students',
+    label: 'Manage Students (Class 1st to 10th)',
+    icon: UserPlus,
+    roles: ['ADMIN', 'TEACHER'],
+  },
   { id: 'classes_subjects', label: 'Classes & Subjects', icon: GraduationCap, roles: ['ADMIN'] },
   { id: 'teachers_students', label: 'Teachers & Students', icon: Users, roles: ['ADMIN', 'TEACHER'] },
   { id: 'attendance', label: 'Attendance', icon: ClipboardCheck, roles: ['ADMIN', 'TEACHER', 'STUDENT'] },
@@ -93,7 +104,7 @@ export function LayoutShell({
 
   const visibleNav = NAV_ITEMS.filter((item) => item.roles.includes(activeRole)).map((item) =>
     item.id === 'teachers_students' && activeRole === 'TEACHER'
-      ? { ...item, label: 'Class & Student Directory' }
+      ? { ...item, label: 'Student Accounts & Logins' }
       : item,
   );
   const currentNav = visibleNav.find((item) => item.id === activeSection) || visibleNav[0];
@@ -101,7 +112,7 @@ export function LayoutShell({
 
   const roleLabel =
     activeRole === 'ADMIN'
-      ? 'Administrator'
+      ? 'Admin Dashboard'
       : activeRole === 'TEACHER'
         ? 'Teacher Portal'
         : 'Student Portal (Read Only)';
@@ -249,10 +260,28 @@ export function LayoutShell({
             >
               <Menu className="w-5 h-5" />
             </button>
-            <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2.5 min-w-0">
               <h1 className="text-base sm:text-lg font-bold text-slate-900 truncate">
                 {currentNav?.label || 'Dashboard'}
               </h1>
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-semibold whitespace-nowrap ${
+                  activeRole === 'ADMIN'
+                    ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                    : activeRole === 'TEACHER'
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                }`}
+              >
+                {activeRole === 'ADMIN' && <ShieldCheck className="w-3.5 h-3.5" />}
+                {activeRole === 'TEACHER' && <BookOpenCheck className="w-3.5 h-3.5" />}
+                {activeRole === 'STUDENT' && <Lock className="w-3.5 h-3.5" />}
+                {activeRole === 'ADMIN'
+                  ? 'Admin Dashboard'
+                  : activeRole === 'TEACHER'
+                    ? 'Teacher Portal'
+                    : 'Student Portal (Read Only)'}
+              </span>
             </div>
           </div>
 

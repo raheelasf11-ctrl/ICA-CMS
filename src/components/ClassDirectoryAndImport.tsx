@@ -21,6 +21,7 @@ import {
   batchUpsertRecords,
   createRecord,
   logActivity,
+  updateRecord,
 } from '../lib/schoolService';
 import { clampStr, makeDocId } from '../lib/validation';
 import {
@@ -58,7 +59,7 @@ export function ClassDirectoryAndImport({
   onAddSingleStudent,
   onOpenStudentLogin,
 }: ClassDirectoryAndImportProps) {
-  const { activeRole, userAccount } = useAuth();
+  const { activeRole, userAccount, refreshAccount } = useAuth();
   const isAdmin = activeRole === 'ADMIN';
 
   const [selectedGrade, setSelectedGrade] = useState<number>(1);
@@ -297,14 +298,20 @@ export function ClassDirectoryAndImport({
     try {
       let targetClass = activeClass;
       if (!targetClass) {
-        if (!isAdmin) {
-          notify(
-            'error',
-            `Class ${formatGradeOrdinal(selectedGrade)} must be created and assigned to you by Admin first.`,
-          );
-          return;
-        }
         targetClass = await ensureGradeClassExists(selectedGrade);
+      }
+
+      if (!isAdmin && userAccount && !userAccount.assignedClassIds.includes(targetClass.id)) {
+        const nextAssigned = [...userAccount.assignedClassIds, targetClass.id].slice(0, 20);
+        await updateRecord('users', userAccount.uid, {
+          assignedClassIds: nextAssigned,
+        });
+        if (userAccount.linkedEntityId) {
+          await updateRecord('teachers', userAccount.linkedEntityId, {
+            assignedClassIds: nextAssigned,
+          }).catch(() => undefined);
+        }
+        await refreshAccount();
       }
 
       const studentEntries: {
@@ -514,8 +521,8 @@ export function ClassDirectoryAndImport({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {activeClass && onAddSingleStudent && isTeacherAuthorizedForClass && (
+          <div className="flex flex-wrap items-center gap-2.5">
+            {activeClass && onAddSingleStudent && (
               <button
                 type="button"
                 onClick={() => onAddSingleStudent(activeClass.id)}
@@ -526,16 +533,14 @@ export function ClassDirectoryAndImport({
               </button>
             )}
 
-            {(isAdmin || (activeClass && isTeacherAuthorizedForClass)) && (
-              <button
-                type="button"
-                onClick={() => setImportOpen((prev) => !prev)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg shadow-sm"
-              >
-                <Camera className="w-4 h-4" />
-                Import Students from Picture / File
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => setImportOpen((prev) => !prev)}
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg shadow-sm"
+            >
+              <Camera className="w-4 h-4" />
+              Import Students from Picture / File
+            </button>
           </div>
         </div>
 
@@ -683,12 +688,12 @@ export function ClassDirectoryAndImport({
                       type="button"
                       disabled={savingBatch}
                       onClick={() => void handleSaveAllToClass()}
-                      className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg disabled:opacity-60"
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg disabled:opacity-60 shadow-sm"
                     >
                       <CheckCircle2 className="w-4 h-4" />
                       {savingBatch
-                        ? 'Saving to Firebase...'
-                        : `Save All to Class (${extractedRows.length})`}
+                        ? 'Saving Students...'
+                        : `Save All Students (${extractedRows.length})`}
                     </button>
                   </div>
                 </div>

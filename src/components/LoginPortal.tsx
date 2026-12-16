@@ -130,24 +130,36 @@ export function LoginPortal() {
                 </p>
               </div>
 
-              <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl mb-5">
-                {PORTALS.map((portal) => (
-                  <button
-                    key={portal.role}
-                    type="button"
-                    onClick={() => {
-                      setSelectedPortal(portal.role);
-                      persistPortalRole(portal.role);
-                    }}
-                    className={`px-3 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-                      selectedPortal === portal.role
-                        ? 'bg-white text-blue-700 shadow-sm'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {portal.label}
-                  </button>
-                ))}
+              <div className="grid grid-cols-3 gap-2 mb-5" role="tablist" aria-label="Select portal role">
+                {PORTALS.map((portal) => {
+                  const isSelected = selectedPortal === portal.role;
+                  return (
+                    <button
+                      key={portal.role}
+                      type="button"
+                      role="tab"
+                      aria-selected={isSelected}
+                      onClick={() => {
+                        setSelectedPortal(portal.role);
+                        persistPortalRole(portal.role);
+                      }}
+                      className={`px-3 py-2.5 text-left rounded-xl border transition-all ${
+                        isSelected
+                          ? 'bg-blue-50 border-blue-600 text-blue-800 shadow-sm ring-1 ring-blue-600/20'
+                          : 'bg-slate-50 border-slate-200 text-slate-600 hover:border-slate-300 hover:text-slate-900'
+                      }`}
+                    >
+                      <span className="block text-xs font-bold leading-tight">{portal.label}</span>
+                      <span className="block text-[10px] text-slate-500 mt-0.5 truncate">
+                        {portal.role === 'ADMIN'
+                          ? 'Admin Dashboard'
+                          : portal.role === 'TEACHER'
+                            ? 'Faculty Portal'
+                            : 'Read-Only'}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
 
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 mb-5">
@@ -158,7 +170,9 @@ export function LoginPortal() {
                     {selectedPortal === 'STUDENT' && <Lock className="w-4 h-4" />}
                   </div>
                   <div className="min-w-0">
-                    <h3 className="text-sm font-semibold text-slate-900">{activePortal.label}</h3>
+                    <h3 className="text-sm font-semibold text-slate-900">
+                      Opening: {activePortal.label}
+                    </h3>
                     <p className="text-xs text-slate-500">{activePortal.subtitle}</p>
                   </div>
                 </div>

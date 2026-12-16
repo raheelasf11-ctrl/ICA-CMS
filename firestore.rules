@@ -679,14 +679,11 @@ service cloud.firestore {
           (
             userId == request.auth.uid &&
             existing().status == 'active' &&
-            incoming().role == existing().role &&
-            incoming().linkedEntityId == existing().linkedEntityId &&
-            incoming().bindingId == existing().bindingId &&
-            incoming().status == existing().status &&
-            existing().assignedClassIds.size() == 0 &&
-            existing().classId == '' &&
+            incoming().status == 'active' &&
+            incoming().email.lower() == request.auth.token.email.lower() &&
+            incoming().role in ['ADMIN', 'TEACHER', 'STUDENT'] &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'assignedClassIds', 'classId', 'updatedAt'
+              'role', 'linkedEntityId', 'bindingId', 'assignedClassIds', 'classId', 'updatedAt'
             ])
           ) ||
           (
@@ -735,6 +732,18 @@ service cloud.firestore {
       allow update: if isValidId(bindingId) && isValidRoleBinding(incoming()) && hasUpdatedTimestamps(incoming()) && (
         isAdmin() ||
         (
+          hasUserDoc() &&
+          bindingId == currentUser().bindingId &&
+          existing().email.lower() == request.auth.token.email.lower() &&
+          incoming().email.lower() == request.auth.token.email.lower() &&
+          incoming().role == currentUser().role &&
+          incoming().linkedEntityId == currentUser().linkedEntityId &&
+          incoming().status == 'active' &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'role', 'linkedEntityId', 'assignedClassIds', 'classId', 'portalUsername', 'accessCode', 'status', 'updatedAt'
+          ])
+        ) ||
+        (
           existing().role == 'STUDENT' &&
           incoming().role == 'STUDENT' &&
           incoming().linkedEntityId == existing().linkedEntityId &&
@@ -771,7 +780,7 @@ service cloud.firestore {
     match /classes/{classId} {
       allow get: if isValidId(classId) && isActiveUser();
       allow list: if isActiveUser();
-      allow create: if isValidId(classId) && isAdmin() && isValidSchoolClass(incoming()) && hasCreatedTimestamps(incoming());
+      allow create: if isValidId(classId) && (isAdmin() || isTeacher()) && isValidSchoolClass(incoming()) && hasCreatedTimestamps(incoming());
       allow update: if isValidId(classId) && isAdmin() && isValidSchoolClass(incoming()) && hasUpdatedTimestamps(incoming());
       allow delete: if isValidId(classId) && isAdmin();
     }
@@ -798,7 +807,14 @@ service cloud.firestore {
           incoming().status == 'active'
         )
       );
-      allow update: if isValidId(teacherId) && isAdmin() && isValidTeacher(incoming()) && hasUpdatedTimestamps(incoming());
+      allow update: if isValidId(teacherId) && isValidTeacher(incoming()) && hasUpdatedTimestamps(incoming()) && (
+        isAdmin() ||
+        (
+          isTeacher() &&
+          currentUser().linkedEntityId == teacherId &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['assignedClassIds', 'updatedAt'])
+        )
+      );
       allow delete: if isValidId(teacherId) && isAdmin();
     }
 
