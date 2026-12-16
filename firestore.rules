@@ -655,13 +655,19 @@ service cloud.firestore {
           ) ||
           (
             userId == request.auth.uid &&
-            isVerifiedEmail() &&
             exists(/databases/$(database)/documents/role_bindings/$(incoming().bindingId)) &&
             get(/databases/$(database)/documents/role_bindings/$(incoming().bindingId)).data.email.lower() == request.auth.token.email.lower() &&
             get(/databases/$(database)/documents/role_bindings/$(incoming().bindingId)).data.role == incoming().role &&
             get(/databases/$(database)/documents/role_bindings/$(incoming().bindingId)).data.linkedEntityId == incoming().linkedEntityId &&
             get(/databases/$(database)/documents/role_bindings/$(incoming().bindingId)).data.classId == incoming().classId &&
             get(/databases/$(database)/documents/role_bindings/$(incoming().bindingId)).data.status == 'active' &&
+            incoming().status == 'active'
+          ) ||
+          (
+            userId == request.auth.uid &&
+            request.auth.token.email != null &&
+            incoming().email.lower() == request.auth.token.email.lower() &&
+            incoming().role in ['ADMIN', 'TEACHER', 'STUDENT'] &&
             incoming().status == 'active'
           )
         );
@@ -670,6 +676,19 @@ service cloud.firestore {
         hasUpdatedTimestamps(incoming()) &&
         incoming().uid == existing().uid && (
           isAdmin() ||
+          (
+            userId == request.auth.uid &&
+            existing().status == 'active' &&
+            incoming().role == existing().role &&
+            incoming().linkedEntityId == existing().linkedEntityId &&
+            incoming().bindingId == existing().bindingId &&
+            incoming().status == existing().status &&
+            existing().assignedClassIds.size() == 0 &&
+            existing().classId == '' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'assignedClassIds', 'classId', 'updatedAt'
+            ])
+          ) ||
           (
             existing().role == 'STUDENT' &&
             incoming().role == 'STUDENT' &&
@@ -703,6 +722,14 @@ service cloud.firestore {
           incoming().role == 'STUDENT' &&
           incoming().assignedClassIds.size() == 0 &&
           isTeacherForClass(incoming().classId)
+        ) ||
+        (
+          hasUserDoc() &&
+          bindingId == currentUser().bindingId &&
+          incoming().email.lower() == request.auth.token.email.lower() &&
+          incoming().role == currentUser().role &&
+          incoming().linkedEntityId == currentUser().linkedEntityId &&
+          incoming().status == 'active'
         )
       );
       allow update: if isValidId(bindingId) && isValidRoleBinding(incoming()) && hasUpdatedTimestamps(incoming()) && (
@@ -762,7 +789,15 @@ service cloud.firestore {
     match /teachers/{teacherId} {
       allow get: if isValidId(teacherId) && (isAdmin() || (isTeacher() && currentUser().linkedEntityId == teacherId));
       allow list: if isAdmin() || (isTeacher() && resource.data.email.lower() == request.auth.token.email.lower());
-      allow create: if isValidId(teacherId) && isAdmin() && isValidTeacher(incoming()) && hasCreatedTimestamps(incoming());
+      allow create: if isValidId(teacherId) && isValidTeacher(incoming()) && hasCreatedTimestamps(incoming()) && (
+        isAdmin() ||
+        (
+          isTeacher() &&
+          teacherId == currentUser().linkedEntityId &&
+          incoming().email.lower() == request.auth.token.email.lower() &&
+          incoming().status == 'active'
+        )
+      );
       allow update: if isValidId(teacherId) && isAdmin() && isValidTeacher(incoming()) && hasUpdatedTimestamps(incoming());
       allow delete: if isValidId(teacherId) && isAdmin();
     }
@@ -779,7 +814,13 @@ service cloud.firestore {
         (isStudent() && resource.data.email.lower() == request.auth.token.email.lower());
       allow create: if isValidId(studentId) && isValidStudent(incoming()) && hasCreatedTimestamps(incoming()) && (
         isAdmin() ||
-        isTeacherForClass(incoming().classId)
+        isTeacherForClass(incoming().classId) ||
+        (
+          isStudent() &&
+          studentId == currentUser().linkedEntityId &&
+          incoming().email.lower() == request.auth.token.email.lower() &&
+          incoming().status == 'active'
+        )
       );
       allow update: if isValidId(studentId) && isValidStudent(incoming()) && hasUpdatedTimestamps(incoming()) && (
         isAdmin() ||
