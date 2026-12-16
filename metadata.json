@@ -1,0 +1,8 @@
+{
+  "name": "Oakridge Smart School CMS",
+  "description": "Role-based School Management System with Admin, Teacher, and read-only Student portals for classes, attendance, weekly diaries, question papers, tests, results, timetables, notices, and printable PDF reports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
